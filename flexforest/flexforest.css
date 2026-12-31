@@ -20,16 +20,33 @@
 	--ff-fade: .25s;    /* presence fade: opacity */
 	--ff-rate: .667;    /* ms of delay per scene-px of wave radius (1 / 1.5 px-per-ms) */
 	--ff-chase: 150;    /* ms the build wavefront trails the destroy wavefront */
-	--ff-edge-inset: 12.5px;   /* how far an edge stops short of a node to clear its fold tag */
+	/* camera + pointer: read once by the view at construction */
+	--ff-margin: 40px;         /* breathing room the camera keeps around framed content */
+	--ff-zoom-min: .05;
+	--ff-zoom-max: 3;          /* manual zoom ceiling */
+	--ff-fit-max: 1.4;         /* autofit never magnifies past this */
+	--ff-wheel: .0014;         /* zoom exponent (base e) per scroll-wheel px: ~1.15x per mouse notch */
+	--ff-pinch: .01;           /* zoom exponent (base e) per trackpad-pinch px: browsers report a pinch as
+	                              ctrl+wheel with deltaY ~ -100*ln(scale), so 1/100 zooms exactly as far as
+	                              the OS pinch gesture (page zoom, Maps). Touch pinch is separate, and literal. */
+	--ff-hold: 500ms;          /* touch long-press */
+	--ff-slop: 3px;            /* pointer travel before a press becomes a drag */
 }
 
-/* Each node carries its own --ff-d (default 0; the view overrides it per render). The
-   transform transition has an explicit 0s delay so the reflow never inherits the ripple;
-   only opacity is delayed. */
-.node, .edge { --ff-d: 0; }
+/* Per-element motion state is registered non-inheriting: a write on the scene or a node
+   restyles that element alone, not every card beneath it (a pan writes --ff-cam per frame). */
+@property --ff-d { syntax: "<number>"; inherits: false; initial-value: 0; }
+@property --ff-cam { syntax: "<number>"; inherits: false; initial-value: 0; }
+
+/* Each node carries its own --ff-d (registered above, initial 0; the view overrides it per
+   render). The transform transition has an explicit 0s delay so the reflow never inherits
+   the ripple; only opacity is delayed. An edge's d is local to its source node and the path
+   rides that node's translate, so a rigidly moving subtree glides its edges by transform
+   alone -- d (re-tessellated every frame it transitions) changes only when the two ends
+   move relative to each other. Same duration + easing on both, so the sum tracks the ends. */
 .node { transition: transform var(--ff-glide) ease 0s,
                     opacity var(--ff-fade) ease calc(var(--ff-d) * var(--ff-rate) * 1ms); }
-.edge { transition: d var(--ff-glide) ease 0s,
+.edge { transition: transform var(--ff-glide) ease 0s, d var(--ff-glide) ease 0s,
                     opacity var(--ff-fade) ease calc(var(--ff-d) * var(--ff-rate) * 1ms); }
 /* Entry is declarative: a freshly inserted node or edge starts transparent and fades in
    after its own delay -- no class, no scheduled frame. Exit is .leave, the same resting
@@ -40,28 +57,54 @@
 /* The camera: the scene's transform is a transition like any other -- the view writes the
    pose and a per-move duration (--ff-cam, ms; 0 while a pointer drags, so the scene
    tracks it exactly). Ease-out cubic so programmatic moves land softly. */
-.ff-scene { transition: transform calc(var(--ff-cam, 0) * 1ms) cubic-bezier(0.33, 1, 0.68, 1); }
+.ff-scene { position: absolute; left: 0; top: 0; transform-origin: 0 0;
+	transition: transform calc(var(--ff-cam, 0) * 1ms) cubic-bezier(0.33, 1, 0.68, 1); }
+/* While a pointer drives the camera, hold the scene on its own compositor layer so a pan
+   moves pixels instead of repainting every card. Only then: a layer kept through a zoom
+   stays rastered at its old scale (blurry text); dropping it re-rasters crisp at rest. */
+.ff-graph.grabbing .ff-scene { will-change: transform; }
 
-/* Camera surface. touch-action:none hands every gesture to the view's pointer handling. */
-.ff-graph { touch-action: none; cursor: grab; }
-.ff-graph.grabbing { cursor: grabbing; }
+/* Camera surface: the root clips the scene and takes every gesture (touch-action:none). */
+.ff-graph { position: relative; overflow: hidden; touch-action: none; cursor: grab; }
+.ff-graph.grabbing { cursor: grabbing; user-select: none; }   /* set on pointerdown, before mousedown's default would anchor a selection the drag then sweeps across every card */
 /* During a pan, content must not eat the drag as a click. */
 .ff-graph.grabbing .node { pointer-events: none; }
 
-/* Fold tags: an HTML pill in a 1x1 foreignObject pinned to the midpoint of the node's
-   top/bottom edge. The browser sizes the label (width: max-content), this cascade centres
-   it (translate -50%,-50%) and draws the tail -- no JS text metrics anywhere. The pill's
-   half-height plus tail stays within --ff-edge-inset above (edges stop short of the tag).
-   Colours and font come from the app: border-color, background, color, font-size. */
-.ctfo { overflow: visible; }
+/* The two layers share the scene's coordinates: a zero-size origin each, everything inside
+   placed by transform. Edges paint beneath the boxes (DOM order) and never take a pointer. */
+.ff-edges { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.ff-nodes { position: absolute; left: 0; top: 0; }
+/* A node box sits at the scene origin and is moved by its translate. Its width is the one the
+   packer assumed (--ff-node-w, from config); its height is its card's. */
+.node { position: absolute; left: 0; top: 0; width: var(--ff-node-w); }
+
+/* The offscreen measurer: a layout boundary, so parking + reading boxes never reflows the page. */
+.ff-measurer { position: absolute; left: -9999px; top: 0; visibility: hidden; contain: layout style; }
+
+/* Fold tags: an HTML pill pinned to the midpoint of the node's top (up) or bottom (down)
+   edge. The browser sizes the label (width: max-content), this cascade centres it on the
+   edge (translate -50%,-50%) and draws the tail -- no JS text metrics anywhere. The pill
+   and tail are opaque (the app's background) and paint above the edge layer: an edge runs
+   on to the node's edge beneath them and shows only from the tail's arms outward.
+   Colours and font come from the app: border-color, background, color, font-size.
+
+   The tail is a --tail square, rotated 45deg, bordered on its two outer sides only. Flush
+   means its side corners -- where the chevron's arms leave the pill -- sit on the centre
+   line of the pill's border, so its centre is offset outward by half a border width; its
+   inner half, fill without border, then paints over the pill's border between the arms. */
 .ctoggle {
-	position: relative; width: max-content; transform: translate(-50%, -50%);
-	padding: 1px 6px; border: 1.2px solid; border-radius: 5px;
+	--b: 1.2px; --tail: 6px;
+	position: absolute; left: 50%; width: max-content; transform: translate(-50%, -50%);
+	padding: 1px 6px; border: var(--b) solid; border-radius: 5px;
 	line-height: 12px; text-align: center; cursor: pointer; user-select: none;
 }
 .ctoggle::after {
-	content: ""; position: absolute; left: 50%; width: 6px; height: 6px;
+	content: ""; position: absolute; left: 50%; width: var(--tail); height: var(--tail);
 	background: inherit; border: inherit;
+	transform: translateX(-50%) rotate(45deg);
 }
-.ctoggle.down::after { bottom: -2.5px; transform: translateX(-50%) rotate(45deg); border-top: none; border-left: none; border-radius: 0 0 2px 0; }
-.ctoggle.up::after { top: -2.5px; transform: translateX(-50%) rotate(45deg); border-bottom: none; border-right: none; border-radius: 2px 0 0 0; }
+.ctoggle.down { top: 100%; }
+.ctoggle.up { top: 0; }
+/* the box (tail + one border) centred half a border outside the padding edge */
+.ctoggle.down::after { bottom: calc(-1 * (var(--b) + var(--tail) / 2)); border-top: none; border-left: none; border-radius: 0 0 2px 0; }
+.ctoggle.up::after { top: calc(-1 * (var(--b) + var(--tail) / 2)); border-bottom: none; border-right: none; border-radius: 2px 0 0 0; }

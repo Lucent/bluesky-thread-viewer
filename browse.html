@@ -3,10 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Every link in a card (profile, date, reply, link card, mention) opens beside the app, so
+     following one never tears down the assembled graph. -->
+<base target="_blank">
 <!-- The archive file is named after the owner DID; the Dockerfile substitutes this href
      at build time. Read by JS for both the fetch URL and the owner-DID identity check. -->
 <link rel="archive" href="__ARCHIVE_FILE__">
 <title>Thread Browser</title>
+<script defer data-domain="threads.lucent.tools" src="https://plausible.io/js/script.js"></script>
 <script>
 	// Apply a saved theme choice before first paint, so there's no flash. With no
 	// saved choice we leave color-scheme:light dark (set in CSS), which follows the OS.
@@ -105,35 +109,41 @@
 	aside mark { background: color-mix(in srgb, var(--hit) 30%, transparent); color: inherit; border-radius: 2px; }
 
 	#view { position: relative; min-width: 0; min-height: 0; }
-	/* cursor + touch-action live in flexforest.css (.ff-graph), added to the svg by the view. */
-	#graph { width: 100%; height: 100%; display: block; background:
+	/* cursor, clipping + touch-action live in flexforest.css (.ff-graph), added by the view. */
+	#graph { width: 100%; height: 100%; background:
 		repeating-linear-gradient(0deg,var(--faint) 0 1px,transparent 1px 26px),
 		repeating-linear-gradient(90deg,var(--faint) 0 1px,transparent 1px 26px), var(--paper); }
+	svg.defs { position: absolute; }   /* zero-size and out of flow, but rendered: display:none would orphan the marker */
 
-	/* `> rect` targets only the post's own box (a direct child), not the rects nested
-	   inside cards or toggles — so a quote/tweet box border doesn't bleed into them. */
-	.node > rect { fill: Canvas; stroke: var(--line); stroke-width: 1.2; rx: 6; }
-	.node:hover > rect { stroke: AccentColor; }
+	/* The node box (an HTML div the view positions) draws the post's fill and ring; each state
+	   below only sets --fill / --ring / --ring-w / --ring-style, and the one .node rule paints
+	   them. The ring is an outline, centred on the box edge (half in, half out), so a thicker
+	   ring (focus, root) never changes the box's layout height. */
+	.node { --fill: Canvas; --ring: var(--line); --ring-w: 1.2px; --ring-style: solid;
+		background: var(--fill); border-radius: 6px;
+		outline: var(--ring-w) var(--ring-style) var(--ring); outline-offset: calc(var(--ring-w) / -2); }
 	/* Authorship colour: every authored post is tinted by default; the ones by the focused
 	   post's author carry .focal (set in JS on each (re)focus) and reset to the plain white
 	   card. Placed after .au (overrides the tint) and before the selection states below. */
-	.node.au > rect { fill: color-mix(in srgb, var(--ext) 13%, Canvas); stroke: var(--ext); }
-	.node.focal > rect { fill: Canvas; stroke: var(--line); }
-	.node.quote > rect { fill: color-mix(in srgb, var(--quote) 10%, Canvas); stroke: color-mix(in srgb, var(--quote) 55%, var(--line)); stroke-dasharray: 4 3; }   /* off-tree quote */
-	.node.tweet > rect { fill: color-mix(in srgb, var(--tweet) 14%, Canvas); stroke: var(--tweet); }   /* a quoted tweet */
+	.node.au { --fill: color-mix(in srgb, var(--ext) 13%, Canvas); --ring: var(--ext); }
+	.node.focal { --fill: Canvas; --ring: var(--line); }
+	.node.quote { --fill: color-mix(in srgb, var(--quote) 10%, Canvas); --ring: color-mix(in srgb, var(--quote) 55%, var(--line)); --ring-style: dashed; }   /* off-tree quote */
+	.node.tweet { --fill: color-mix(in srgb, var(--tweet) 14%, Canvas); --ring: var(--tweet); }   /* a quoted tweet */
 	/* selection states last, so a ring always shows over any author/type colour */
-	.node.hit > rect { stroke: var(--hit); stroke-width: 2.5; fill: color-mix(in srgb, var(--hit) 18%, Canvas); }
-	.node.focus > rect { fill: color-mix(in srgb, AccentColor 16%, Canvas); stroke: AccentColor; stroke-width: 2; }
-	.node.root > rect { stroke-width: 3.5; }   /* a pinned thread root — ⌘-click to remove it */
-	.node .dbl { fill: none; stroke: var(--quote); stroke-width: 1; }
+	.node.hit { --ring: var(--hit); --ring-w: 2.5px; --fill: color-mix(in srgb, var(--hit) 18%, Canvas); }
+	.node.focus { --fill: color-mix(in srgb, AccentColor 16%, Canvas); --ring: AccentColor; --ring-w: 2px; }
+	.node.root { --ring-w: 3.5px; }   /* a pinned thread root — ⌘-click to remove it */
+	/* a grafted quote-reply shortcut: a second, inner box — a gap of the node's own fill, then a quote-coloured line */
+	.node.graft { box-shadow: inset 0 0 0 3px var(--fill), inset 0 0 0 4px var(--quote); }
 
-	/* A post is an HTML card inside a <foreignObject>: the browser wraps the text and
-	   lays out the media. The SVG rect behind it draws the border/fill, so the card is
-	   transparent. The view's offscreen measurer wears this same class, so measurement
-	   sees identical styling. */
+	/* A post is an HTML card inside its node box: the browser wraps the text and lays out
+	   the media. The box behind it draws the fill/ring, so the card is transparent. New
+	   boxes are measured whole in the view's offscreen measurer (inside #graph), so
+	   measurement sees identical styling, node classes included. */
 	.post { width: 240px; box-sizing: border-box; padding: 8px 11px; background: transparent;
 		font-family: inherit; font-size: 12px; line-height: 1.36; color: CanvasText; cursor: default;
-		overflow-wrap: anywhere; }
+		overflow-wrap: anywhere;
+		contain: content; }   /* each card its own layout/paint boundary: a late image or a playing video restyles only itself */
 	.node.quote:not(.tweet) .post { cursor: pointer; }   /* a satellite click loads its own graph */
 	.post header { display: flex; gap: 5px; align-items: center;
 		font-size: 0.83em; color: GrayText; margin-bottom: 3px; }
@@ -197,7 +207,9 @@
 		position: absolute; background: color-mix(in srgb, Canvas 88%, transparent);
 		border: 1px solid var(--line); border-radius: 5px; color: GrayText;
 	}
-	#legend, #help { bottom: 10px; padding: 0.3em 0.6em; font-size: 0.78em; }
+	/* Passive labels floating on the canvas: presses fall through to it, so a drag that starts
+	   on one pans (and can't begin a text selection that sweeps across every card). */
+	#legend, #help { bottom: 10px; padding: 0.3em 0.6em; font-size: 0.78em; pointer-events: none; }
 	#legend { left: 10px; }
 	#help { right: 10px; max-width: 15em; text-align: right; }
 	#legend svg { vertical-align: middle; }
@@ -234,7 +246,10 @@
 <main>
 	<aside id="sidebar"></aside>
 	<section id="view">
-		<svg id="graph">
+		<div id="graph"></div>
+		<!-- Shared defs for every svg on the page: the quote-edge arrowhead (referenced from the
+		     view's edge layer by CSS) and the card glyphs (<use> from each post's footer). -->
+		<svg class="defs" width="0" height="0" aria-hidden="true">
 			<defs>
 				<marker id="qarrow" viewBox="0 0 9 8" refX="8" refY="4"
 								markerWidth="9" markerHeight="8" orient="auto">
@@ -285,9 +300,9 @@
 <script type="module">
 // ES module: strict by default, module-scoped (no globals leak), and deferred —
 // so the DOM is already parsed when this runs.
-// Pure, DOM-free layout engine (visible-subgraph build, text wrap, flextree forest).
-// We hand it the data model by reference; it hands back geometry. render() draws it.
-import { initLayout, buildVisible, localRoot, isLocalRoot, isAncestor, isNoise, descendantCount,
+// Pure, DOM-free layout layer: builds the visible subgraph and describes it for the view.
+// It holds the data model by reference (initLayout), so fetches that mutate it need no resync.
+import { initLayout, buildVisible, describe, localRoot, isLocalRoot, isAncestor, isNoise, descendantCount,
 	NODE_W, GAPS } from "./layout.js";
 import { FlexForest } from "./flexforest/flexforest-view.js";
 // index entries are compact: { t:text, d:createdAt, p:parentRkey?, q:[quoted]?,
@@ -322,24 +337,17 @@ const APPVIEW = "https://public.api.bsky.app/xrpc";
 
 let FOCUS = null;
 
-// NODE_W (box width) comes from layout.js; post padding/spacing live in the .post CSS,
-// since the browser now lays out and measures the card.
-
 const $ = (s) => document.querySelector(s);
 const setStatus = (m) => { $("#status").textContent = m; };
-const svg = $("#graph");
 
 // The forest view owns the scene DOM, measurement, packing, the reconcile, the two motion
-// timelines (one-shot reflow + rippled presence), the camera, and pointer interaction — all
-// formerly inline here. We hand it a forest description plus, per key, finished card content
-// and a class string; it draws and animates. renderNode / edgeClass / onActivate / onFold
+// timelines (one-shot reflow + rippled presence), the camera, and pointer interaction. We
+// hand it a forest description plus, per key, finished card content and a class string; it
+// draws and animates. renderNode / edgeClass / onActivate / onFold
 // (hoisted, defined below) are the only place thread vocabulary meets the library.
-// Layout mode: layered (depth = aligned rows, top-anchored, clade-style) vs variable-height
-// (each reply a gap below its parent's actual bottom, thread-style). Temporarily ON to view
-// the thread data layered; flip to false to return to thread mode.
-const LAYERED = false;
-const view = new FlexForest(svg, {
-	config: {nodeW: NODE_W, ...GAPS, layered: LAYERED},
+// Variable-height layout (layered: false): each reply a gap below its parent's actual bottom.
+const view = new FlexForest($("#graph"), {
+	config: {nodeW: NODE_W, ...GAPS, layered: false},
 	renderNode, nodeClass, edgeClass, onActivate, onFold,
 });
 
@@ -488,6 +496,11 @@ function populateHeader() {
 function updateHeader(rk) {
 	const e = INDEX[rk];
 	if (!e) return;
+	// Same author as already shown: skip the rewrite — it would re-assign the avatar src and
+	// reflow the header (and with it the graph's box) on every refocus.
+	const account = $("#account");
+	if (account.dataset.did === e.did) return;
+	account.dataset.did = e.did;
 	document.body.classList.toggle("offsite", e.did !== DID);   // off-site = not the archive owner → hide the archive-only sidebar
 	const a = authorOf(rk);
 	const avEl = $("#avatar");
@@ -553,7 +566,7 @@ function searchText(e) {
 }
 
 // ---------- post content (DOM) ----------
-// A post is an HTML card inside a <foreignObject>: the browser wraps the text, lays
+// A post is an HTML card inside its node box: the browser wraps the text, lays
 // out the images/card/video, and the view measures the height for the tidy-tree packing.
 // Cards are built node by node -- el() sets attributes and appends children (strings
 // become text nodes) -- so there is no markup string and nothing to escape.
@@ -677,20 +690,13 @@ const fmtCount = (n) => !n ? ""
 	: n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k"
 	: String(n);
 
-// Measurement and SVG node/edge drawing moved into flexforest-view; the page only supplies
-// each card's builder (buildPost) and a class string via renderNode.
-
-// Who wrote a post: a fetched post carries its author DID; an archive post is the
-// account whose repo we loaded (DID). Used to colour posts by author, not by account.
-const authorDid = (rk) => INDEX[rk] && INDEX[rk].did;
-
 // ---------- app <-> library callbacks ----------
 // The only place post/quote/thread vocabulary meets flexforest-view. They read currentView
 // (set by render) plus the live model and FOCUS/PINS/search — no DOM, no geometry.
 
 // A node's class string from its kind + the current selection/search state. The library
-// prepends "node " and recomputes this on every render and on view.refresh() — so the old
-// markFocal/markSearchHits/setFocusNode passes are gone; the cascade reads these classes.
+// prepends "node " and recomputes this on every render and on view.refresh(); the cascade
+// reads these classes for every selection, authorship and search highlight.
 function nodeClass(rk) {
 	const e = INDEX[rk], m = currentView.meta[rk];
 	let cls;
@@ -701,7 +707,8 @@ function nodeClass(rk) {
 		cls = e.tweet ? "tweet" : "au";                                       // every authored tree post is tinted
 		if (rk === FOCUS) cls += " focus";
 		if (PINS.length > 1 && PINS.includes(rk)) cls += " root";
-		if (!e.tweet && authorDid(rk) === authorDid(FOCUS)) cls += " focal";  // whiten the focused author's posts
+		if (!e.tweet && e.did === INDEX[FOCUS].did) cls += " focal";           // whiten the focused author's posts
+		if (m.graft) cls += " graft";                                          // the double box: a quote-reply shortcut
 	}
 	const q = $("#q").value.trim().toLowerCase();
 	if (q && searchText(e).includes(q)) cls += " hit";
@@ -709,9 +716,9 @@ function nodeClass(rk) {
 }
 
 // Everything the view needs to draw + measure one node: the card builder (called once per
-// card life — the element is measured offscreen, then adopted into the node), the node
-// class, a content cache key, the double-box flag (a grafted quote-reply shortcut), and
-// the fold-tag labels.
+// card life), the node class, a content/height cache key, and the fold-tag labels. The key
+// carries the quote direction because the cascade adds its "quoted ↳" / "→ quotes" label
+// from the node class — same post, different height.
 function renderNode(rk) {
 	const e = INDEX[rk], m = currentView.meta[rk];
 	let downFold, upFold;
@@ -720,7 +727,7 @@ function renderNode(rk) {
 		if (e.p && INDEX[e.p]) upFold = UPCOLLAPSED.has(rk) ? String(descendantCount(localRoot(rk)) - descendantCount(rk)) : "–";
 	}
 	return {content: () => buildPost(rk, m.badge), className: nodeClass(rk),
-		contentKey: `${rk} ${m.badge}`, dbl: m.graft, downFold, upFold};
+		contentKey: `${rk} ${m.badge} ${m.dir || ""}`, downFold, upFold};
 }
 
 // Edge class by kind: a structural edge into a grafted quote-reply is solid amber; quote
@@ -750,7 +757,7 @@ function onFold(rk, dir) {
 		const folding = !COLLAPSED.has(rk);
 		folding ? COLLAPSED.add(rk) : COLLAPSED.delete(rk);
 		pruneCollapsed();                       // a new fold may subsume folds beneath it
-		writeState(false);                      // the fold is part of the view — record it in the hash
+		writeState();                           // the fold is part of the view — record it in the hash
 		lastPinsKey = null;
 		render(FOCUS, rk, folding);             // wave radiates from the toggled node; fade-then-reflow when folding shut
 	} else {
@@ -758,7 +765,7 @@ function onFold(rk, dir) {
 		up ? UPCOLLAPSED.delete(rk) : UPCOLLAPSED.add(rk);
 		if (!up && !isAncestor(rk, FOCUS) && FOCUS !== rk) FOCUS = rk;   // re-rooting hid the focus → pull it down to rk
 		pruneCollapsed();
-		writeState(false);
+		writeState();
 		lastPinsKey = null;
 		render(FOCUS, rk);
 	}
@@ -821,8 +828,10 @@ function writeHash(focus, pins, replace) {
 // The header URL field is a window into the hash: it shows the current view's hash
 // and editing it loads that thread (a pasted post URL is normalised to a token first).
 const syncURL = () => { $("#url").value = decodeURIComponent(location.hash.slice(1)); };
-// Write the live view (focus + pins + both fold sets) — used by the fold toggles.
-const writeState = (replace) => writeHash(FOCUS, PINS, replace);
+// Write the live view (focus + pins + both fold sets) — used by the fold toggles. Replaces:
+// a fold reshapes the current view rather than navigating, so Back leaves the thread
+// instead of stepping back through every fold.
+const writeState = () => writeHash(FOCUS, PINS, true);
 
 function parseHash() {
 	const raw = decodeURIComponent(location.hash.slice(1));
@@ -831,8 +840,9 @@ function parseHash() {
 	const pasted = normalizeRef(raw);
 	if (pasted) return {focus: pasted, roots: [], collapsed: [], up: []};
 	const [focus, rootsStr = "", colStr = "", upStr = ""] = raw.split(";");
-	// A local focus must be held; a network focus ("did/rkey") is fetched by showView.
-	if (!focus || (!parseRef(focus).did && !INDEX[focus])) return null;
+	// Any focus token is resolvable: "did/rkey" names its repo, a bare rkey is the owner's.
+	// Whichever isn't held yet is fetched by showView.
+	if (!focus) return null;
 	return {focus, roots: rootsStr.split(",").filter(Boolean),
 		collapsed: colStr.split(",").filter(Boolean), up: upStr.split(",").filter(Boolean)};
 }
@@ -863,8 +873,9 @@ async function showView(focus, roots, push, collapsed, up) {
 	for (const r of [fRef, ...rootRefs]) {
 		const e = INDEX[r.rkey];
 		if (r.did) want(r.did, r.rkey);                              // "did/rkey" token from the hash → fetch that did
-		else if (e && e.xp) want(e.xrd || DID, e.xr || r.rkey);      // our post that replied outward → fetch the external root (siblings come with it)
-		else if (e && e.did) want(e.did, r.rkey);                    // any other held post (ours or someone else's) → pull its live thread to catch new replies/quotes with their counts
+		else if (!e) want(DID, r.rkey);                              // bare token we don't hold → the owner's post, newer than the archive
+		else if (e.xp) want(e.xrd || DID, e.xr || r.rkey);           // our post that replied outward → fetch the external root (siblings come with it)
+		else want(e.did, r.rkey);                                    // any other held post (ours or someone else's) → pull its live thread to catch new replies/quotes with their counts
 	}
 	const focusRk = fRef.rkey;
 	// A hash restore carries both fold sets; force a real relayout, since a fold set —
@@ -889,7 +900,7 @@ async function showView(focus, roots, push, collapsed, up) {
 		for (const r of rootRefs) if (INDEX[r.rkey]) add(localRoot(r.rkey));
 		add(localRoot(focusRk));
 		pins.sort();                                 // canonical: same threads always lay out + hash the same
-		FOCUS = focusRk; PINS = pins;
+		PINS = pins;                                 // render sets FOCUS, after capturing the old one as its anchor
 		pruneCollapsed();
 		return render(focusRk);                      // the view's settle promise, so we can await the build below
 	};
@@ -900,9 +911,11 @@ async function showView(focus, roots, push, collapsed, up) {
 		const first = paint();
 		if (myToken === showViewToken) writeHash(focusRk, PINS, replace);
 		if (toFetch.length) {
-			await Promise.all(toFetch.map(fetchThread));
+			const grew = await Promise.all(toFetch.map(fetchThread));
 			await first;                                 // let the first build's animation settle before folding in fetched posts
-			if (myToken === showViewToken) { lastPinsKey = null; paint(); }
+			// Only a fetch that brought a new post or reply link changes the graph; otherwise
+			// the cached paint already is the view, and a second full relayout is pure churn.
+			if (myToken === showViewToken && grew.some(Boolean)) { lastPinsKey = null; paint(); }
 		}
 	} else {
 		setStatus("Loading thread…");
@@ -977,20 +990,12 @@ function render(focus, anchorOverride = null, collapseFirst = false) {
 	// exists wins), and the collapse choreography flag. anchorOverride is the toggled fold.
 	lastPinsKey = pinsKey();
 	return view.update({
-		nodes: v.tree,
-		children: v.treeKids,
-		roots: v.displayRoots,
-		crossEdges: v.quoteEdges,
-		sidecars: v.satNodes.map(s => ({key: s.rkey, anchor: s.anchor, side: s.dir === "in" ? "left" : "right"})),
-		sidecarEdges: v.satEdges.map(e => ({anchor: e.anchor, key: e.sat, side: e.dir === "in" ? "left" : "right"})),
+		...describe(v),
 		origin: anchorOverride || focus,
 		anchorKeys: [anchorOverride, prevFocus, focus].filter(Boolean),
 		collapseFirst,
 	});
 }
-
-// (Layers, reconcile, the stagger/leave waves, finalize, and the camera all live in
-// flexforest-view now. render() above hands the view a description; the view does the rest.)
 
 const rkeyOf = (uri) => uri.split("/").pop();
 
@@ -1012,7 +1017,8 @@ function normalizeRef(raw) {
 const FETCHED = new Set();
 // Pull a whole thread for a post anywhere on the network in ONE getPostThread call —
 // ancestors via .parent (backward) and replies via .replies (forward) — and inject
-// every post we don't already hold. authority may be a DID or a handle.
+// every post we don't already hold. authority may be a DID or a handle. Resolves true when
+// the graph grew (a new post, or a new reply link between held ones).
 async function fetchThread(ref) {
 	const uri = `at://${ref.did}/app.bsky.feed.post/${ref.rkey}`;
 	if (FETCHED.has(uri)) return;
@@ -1025,15 +1031,18 @@ async function fetchThread(ref) {
 		thread = (await resp.json()).thread;
 	} catch (err) { console.warn("fetchThread failed", uri, err); return; }
 	if (!thread || !thread.post) return;
-	const addNode = (post) => INDEX[rkeyOf(post.uri)] ? rkeyOf(post.uri) : injectExternal(post);
+	let grew = false;
+	const addNode = (post) => { const rk = rkeyOf(post.uri); if (INDEX[rk]) return rk; grew = true; return injectExternal(post); };
+	const link = (p, c) => { if (linkReply(p, c)) grew = true; };
 	const focusRk = addNode(thread.post);
 	for (let n = thread.parent, child = focusRk; n && n.post && n.post.uri; n = n.parent) {
-		const rk = addNode(n.post); linkReply(rk, child); child = rk;            // backward
+		const rk = addNode(n.post); link(rk, child); child = rk;                 // backward
 	}
 	(function down(n) {                                                          // forward
 		const prk = addNode(n.post);
-		for (const r of n.replies || []) if (r && r.post && r.post.uri) { linkReply(prk, addNode(r.post)); down(r); }
+		for (const r of n.replies || []) if (r && r.post && r.post.uri) { link(prk, addNode(r.post)); down(r); }
 	})(thread);
+	return grew;
 }
 
 // Add a fetched outside post to INDEX as a real (external) node, if we don't
@@ -1189,14 +1198,15 @@ function injectQuoted(embed) {
 }
 
 // Record that childRk is a reply to parentRk (sets the parent pointer on fetched
-// nodes and wires up the child list so the reply tree can walk through them).
+// nodes and wires up the child list so the reply tree can walk through them). True when
+// the link is new.
 function linkReply(parentRk, childRk) {
 	if (INDEX[childRk] && !INDEX[childRk].p) INDEX[childRk].p = parentRk;   // only set an unknown parent (never relink a held post)
 	const kids = children[parentRk] || (children[parentRk] = []);
-	if (!kids.includes(childRk)) {
-		kids.push(childRk);
-		kids.sort((a, b) => (INDEX[a].d || "").localeCompare(INDEX[b].d || ""));
-	}
+	if (kids.includes(childRk)) return false;
+	kids.push(childRk);
+	kids.sort((a, b) => (INDEX[a].d || "").localeCompare(INDEX[b].d || ""));
+	return true;
 }
 
 // Restore the view encoded in the hash (shared link, reload, Back/Forward).
@@ -1210,13 +1220,6 @@ function showHash(initial) {
 	else { const f = topThreads()[0]; if (f) navigate(f.rkey); }
 }
 
-// Focus highlight, focal-author whitening, and search rings used to be separate DOM passes
-// (setFocusNode/markFocal/markSearchHits); they're now folded into nodeClass + view.refresh().
-// Edge geometry (quoteCurve), the camera (fitView/panIntoView), and pointer interaction all
-// moved into flexforest-view too.
-
-// Pan / zoom / pinch / long-press and the camera all live in flexforest-view (it binds the
-// svg + window pointer handlers in its constructor). The page only drives the Fit button.
 $("#fit").onclick = () => view.fit();
 
 // The URL field sets the hash, which drives everything (hashchange → showHash). A
@@ -1269,8 +1272,6 @@ $("#sidebar").addEventListener("mouseleave", () => setKin(null));
 // history move; showHash's lastShown guard collapses them to a single restore.
 window.addEventListener("popstate", () => showHash(false));
 window.addEventListener("hashchange", () => showHash(false));
-// (The view refits on its own ResizeObserver when the svg box changes — sidebar toggle,
-// window resize — gated on userMoved and an in-flight animation.)
 load();   // module is deferred, so the DOM is ready
 </script>
 </body>

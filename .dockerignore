@@ -5,7 +5,9 @@ __pycache__/
 node_modules/
 index.json
 test_layout.mjs
-diag_layout.mjs
 LAYOUT.md
 README.md
 *.txt
+*.car
+*.jsonl
+did:*/

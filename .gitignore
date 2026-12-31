@@ -3,3 +3,4 @@ did:plc:*/
 *.car
 .env
 index.json
+__pycache__/

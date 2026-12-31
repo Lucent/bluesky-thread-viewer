@@ -1,4 +1,4 @@
-// flexforest-view -- the retained-mode forest view. Owns the SVG node/edge DOM, height
+// flexforest-view -- the retained-mode forest view. Owns the node/edge DOM, height
 // measurement, the reconcile (keep / move / create / destroy), the camera, and pointer
 // interaction. It knows nothing about posts, quotes, or clades: the app hands it a forest
 // description plus, per key, a builder for the finished card element and a class string;
@@ -15,58 +15,69 @@
 //     itself); exit is .leave, and a leaver removes itself when its fade's transitionend
 //     lands. The library never schedules the ripple with timers; the cascade does.
 //     Durations/easing/rate live in flexforest.css and are the source of truth.
+//
+// Nodes are HTML (absolutely positioned boxes holding the app's card), and only the edges
+// are SVG -- one overlay layer beneath them, in the same scene coordinates. Both sit inside
+// one HTML camera element. HTML is the point: a transform transition on an HTML box runs on
+// the compositor, so the reflow glide and the camera move pixels instead of repainting
+// every card per frame (SVG transforms repaint on the main thread), and the cards escape
+// foreignObject, the browsers' slow and (in Safari) misplaced path for HTML-in-SVG.
 import { packForest } from "./flexforest.js";
 
 const SVGNS = "http://www.w3.org/2000/svg";
 
 export class FlexForest {
-	// svg: the <svg> element. opts:
+	// root: the container element (a sized block; the view fills it). opts:
 	//   config:     {nodeW, hGap, vGap, sideGap, sideVGap}
-	//   renderNode: key -> {content, className, contentKey, dbl?, downFold?, upFold?}
-	//               content = () => Element, the finished card (it carries its own class, so
-	//               the measurer and the foreignObject style it identically); called once per
-	//               card life -- the element is measured offscreen, then adopted into the
-	//               node. className = classes for the node <g>; contentKey = measure/skip-
-	//               rebuild cache key; downFold/upFold = fold-tag label strings (omit for no tag).
-	//   nodeClass:  key -> string   (the node <g> class only; used by refresh() to restyle
+	//   renderNode: key -> {content, className, contentKey, downFold?, upFold?}
+	//               content = () => Element, the finished card; called once per card life.
+	//               The node box (div.node + className) is styled by the app -- fill, ring,
+	//               radius -- and sizes to the card. className = classes for the node box;
+	//               contentKey = measure/skip-rebuild cache key (it must cover everything that
+	//               changes the box's height, class-driven content included); downFold/upFold =
+	//               fold-tag label strings (omit for no tag).
+	//   nodeClass:  key -> string   (the node box class only; used by refresh() to restyle
 	//               on focus/search changes without rebuilding content)
 	//   edgeClass:  ({from,to,kind}) -> string   (kind: "child"|"cross"|"sidecar")
 	//   onActivate: (key, ev)        a node was tapped (ev may be {longPress:true})
 	//   onFold:     (key, dir)       a fold tag was clicked (dir: "down"|"up")
-	constructor(svg, opts) {
-		this.svg = svg;
+	constructor(root, opts) {
+		this.root = root;
 		this.opts = opts;
 		this.config = opts.config;
-		svg.classList.add("ff-graph");
-		this.scene = this._el("g", {class: "ff-scene"}, svg);
-		this.edgeLayer = this._el("g", {}, this.scene);
-		this.nodeLayer = this._el("g", {}, this.scene);
+		root.classList.add("ff-graph");
+		root.style.setProperty("--ff-node-w", `${this.config.nodeW}px`);   // the box width the packer assumed
+		this.scene = this._div("ff-scene", root);
+		this.edgeLayer = this._el("svg", {class: "ff-edges"}, this.scene);
+		this.nodeLayer = this._div("ff-nodes", this.scene);
 		this.nodeEls = {};
 		this.edgeItems = [];
 		this._settleUntil = 0;   // when the in-flight ripple lands; gates the resize refit
 		this._lastScene = null;
 		this.lastPos = null; this.lastH = null; this.lastBounds = null;
 
-		// camera
+		// camera. Its tuning lives in flexforest.css; read once here (deferred module scripts run
+		// after the stylesheet lands), so no wheel tick or pinch frame pays a style read.
+		this.cam = {margin: this._cssNum("--ff-margin"), zoomMin: this._cssNum("--ff-zoom-min"),
+			zoomMax: this._cssNum("--ff-zoom-max"), fitMax: this._cssNum("--ff-fit-max"),
+			wheel: this._cssNum("--ff-wheel"), pinch: this._cssNum("--ff-pinch"), hold: this._cssTime("--ff-hold"), slop: this._cssNum("--ff-slop")};
+		// The viewport rect, re-read only when the root's box changes (the ResizeObserver below,
+		// whose callback runs after layout, so the read is free) -- never forced mid-reconcile.
+		this.rect = root.getBoundingClientRect();
 		this.tx = 0; this.ty = 0; this.scale = 1;
 		this.userMoved = false;
 		this.applyTransform();   // resting pose, so stopCam's matrix read-back always parses
 
-		// offscreen staging ground: unknown-height cards are parked here (all writes), read
-		// in one flush (all reads), then adopted into their nodes -- built once, never rebuilt
-		this.measurer = document.createElement("div");
-		this.measurer.style.cssText = `position:absolute;left:-9999px;top:0;width:${this.config.nodeW}px;visibility:hidden`;
-		document.body.appendChild(this.measurer);
+		// Offscreen staging ground for NEW node boxes: built whole (class, card, tags) and parked
+		// here (all writes), read in one flush (all reads), then moved into the node layer. Inside
+		// the root, so the app's cascade styles a parked box exactly as a placed one. The move is
+		// a remove+insert, so the box enters the layer style-fresh and @starting-style fades it in.
+		this.measurer = this._div("ff-measurer", root);
 		this._hcache = {};
 
-		// content height can change after layout (a card expands); reflow when it does.
+		// a node's height can change after layout (a card expands); reflow when it does.
 		// Dormant where content is immutable -- the observed size simply never changes.
-		this._ro = new ResizeObserver((entries) => {
-			for (const e of entries) {
-				const key = e.target.__ffkey;
-				if (key != null) this._onResize(key);
-			}
-		});
+		this._ro = new ResizeObserver((entries) => this._onResize(entries));
 
 		this._bindPointers();
 	}
@@ -78,7 +89,13 @@ export class FlexForest {
 		if (parent) parent.appendChild(n);
 		return n;
 	}
-	_css(name) { return getComputedStyle(this.svg).getPropertyValue(name).trim(); }
+	_div(cls, parent) {
+		const n = document.createElement("div");
+		n.className = cls;
+		parent.appendChild(n);
+		return n;
+	}
+	_css(name) { return getComputedStyle(this.root).getPropertyValue(name).trim(); }
 	_cssNum(name) { return parseFloat(this._css(name)); }
 	_cssTime(name) { const v = this._css(name); return v.endsWith("ms") ? parseFloat(v) : parseFloat(v) * 1000; }
 
@@ -96,22 +113,23 @@ export class FlexForest {
 		this._lastScene = scene;
 		const {nodes, sidecars, origin, anchorKeys, fit = true, collapseFirst} = scene;
 
-		// Per-key spec (only the keys actually shown). Cards with unknown heights are built
-		// now and parked in the measurer -- all writes first, then one flush serves every
-		// offsetHeight read. Each built element rides its spec (spec.el) and is adopted by
-		// _fillNode, so a card is constructed exactly once.
+		// Per-key spec (only the keys actually shown), filled into its box now: a survivor's box
+		// in place, a new key's box built whole and parked in the measurer (it joins nodeEls at
+		// the reconcile). All writes first, then one flush serves every offsetHeight read --
+		// only for content the height cache hasn't seen.
 		this.measurer.replaceChildren();   // orphans from an interrupted collapse cycle
 		const specs = {}, H = {};
 		const spec = (k) => {
 			if (k in specs) return;
 			const s = specs[k] = this.opts.renderNode(k);
-			if (!(s.contentKey in this._hcache)) this.measurer.appendChild(s.el = s.content());
+			s.box = this.nodeEls[k] || this.measurer.appendChild(this._makeNode(k));
+			this._fillNode(s.box, k, s);
 		};
 		for (const k of nodes) spec(k);
 		for (const s of sidecars) spec(s.key);
 		for (const k in specs) {
 			const s = specs[k];
-			H[k] = s.el ? (this._hcache[s.contentKey] = s.el.offsetHeight) : this._hcache[s.contentKey];
+			H[k] = this._hcache[s.contentKey] ??= s.box.offsetHeight;
 		}
 
 		// pack, then fold node + sidecar positions into one geometry map
@@ -159,9 +177,11 @@ export class FlexForest {
 	// with no relayout, no measure, no content rebuild. Uses the cheap nodeClass callback
 	// rather than renderNode (whose card builder we don't need here).
 	refresh() {
-		for (const k in this.nodeEls)
-			this.nodeEls[k].setAttribute("class", "node " + (this.opts.nodeClass(k) || ""));
+		for (const k in this.nodeEls) this._setClass(this.nodeEls[k], "node " + (this.opts.nodeClass(k) || ""));
 	}
+	// Write-if-changed: re-setting an identical class or d still invalidates style (and a d
+	// re-parses its path), so a reconcile touches only what actually moved or restyled.
+	_setClass(el, cls) { if (el.getAttribute("class") !== cls) el.setAttribute("class", cls); }
 
 	fit() { if (this.lastBounds) this.fitTo(this.lastBounds, this._cssTime("--ff-glide")); }
 
@@ -183,7 +203,7 @@ export class FlexForest {
 		// a flush between a fresh node's insertion and its --ff-d write would start its
 		// @starting-style fade with zero delay. One read here, then hands off the cascade
 		// until _stagger has written every delay.
-		const css = {inset: this._cssNum("--ff-edge-inset"), rate: this._cssNum("--ff-rate"),
+		const css = {rate: this._cssNum("--ff-rate"),
 			chase: this._cssNum("--ff-chase"), glide: this._cssTime("--ff-glide")};
 		const {nodes, sidecars, origin, fit = true} = scene;
 		const items = [];
@@ -194,16 +214,17 @@ export class FlexForest {
 		for (const i of items) if (!this.nodeEls[i.k]) added.push(i.k);
 		for (const k in this.nodeEls) if (!want.has(k)) removed.push(k);
 
-		// keep / move / create -- every transform is written here, one shot
+		// keep / move / create -- every transform is written here, one shot. A new box moves
+		// from the measurer into the layer (style-fresh: no transform transition from the
+		// parked pose, and @starting-style takes its entry fade once _stagger writes --ff-d).
 		for (const i of items) {
 			let g = this.nodeEls[i.k];
-			if (!g) { g = this._makeNode(i.k); this.nodeLayer.appendChild(g); this.nodeEls[i.k] = g; }
-			this._fillNode(g, i.k, i.h, i.spec);
-			g.style.transform = `translate(${i.x}px,${i.y}px)`;
+			if (!g) { g = this.nodeEls[i.k] = this.nodeLayer.appendChild(i.spec.box); this._ro.observe(g); }
+			if (g.__x !== i.x || g.__y !== i.y) g.style.transform = `translate(${i.x}px,${i.y}px)`;
 			g.__x = i.x; g.__y = i.y; g.__h = i.h;
 		}
 
-		this._reconcileEdges(scene, geo, H, specs, css.inset);
+		this._reconcileEdges(scene, geo, H);
 		this.lastPos = geo; this.lastH = H; this.lastBounds = bounds;
 		// when the app names a subset to frame (an expand: the opened node + its new descendants),
 		// autofit targets that region instead of the whole tree
@@ -220,37 +241,48 @@ export class FlexForest {
 		return this._stagger(added, removed, origin, replace, bounds, fit, fitBounds, css);
 	}
 
-	_reconcileEdges(scene, geo, H, specs, inset) {
+	_reconcileEdges(scene, geo, H) {
 		const {children, crossEdges, sidecarEdges} = scene;
 		const nodeW = this.config.nodeW;
 		const old = {};
 		for (const it of this.edgeItems) old[`${it.a}|${it.b}`] = it.el;
 		const seen = new Set();
 		this.edgeItems = [];
-		const setEdge = (a, b, d, cls) => {
-			const key = `${a}|${b}`;
+		// Each path rides its source node's translate (o) and its d is drawn relative to it --
+		// a subtree that moves rigidly re-writes no d at all, it just glides (see .edge).
+		const setEdge = (a, b, o, d, cls) => {
+			const key = `${a}|${b}`, t = `translate(${o.x}px,${o.y}px)`;
 			seen.add(key);
 			let p = old[key];
 			const fresh = !p;
-			if (p) { p.setAttribute("d", d); p.setAttribute("class", cls); }
-			else p = this._el("path", {d, class: cls}, this.edgeLayer);
+			if (fresh) p = this._el("path", {d, class: cls}, this.edgeLayer);
+			else {
+				if (p.getAttribute("d") !== d) p.setAttribute("d", d);
+				this._setClass(p, cls);
+			}
+			if (p.__t !== t) p.style.transform = p.__t = t;   // the expando, not style.transform, which reserializes
 			this.edgeItems.push({el: p, a, b, fresh});
 		};
-		// structural parent -> child edges, clearing each node's fold tag by --ff-edge-inset
+		// rounded, so anchor-shift float noise on a rigid move can't spell the same d differently
+		const r2 = (v) => Math.round(v * 100) / 100;
+		const rel = (p, o) => ({x: r2(p.x - o.x), y: r2(p.y - o.y)});
+		// Structural parent -> child edges run box edge to box edge. A fold tag sits on that
+		// edge, opaque and in the layer above, so the line's end tucks beneath it and emerges
+		// at the tail's arms -- never butted against the tip, where a rounded corner and
+		// antialiasing would leave a seam (Ptree's square-cap-under-the-tile rule).
 		for (const k in children) for (const c of children[k]) {
-			const pa = geo[k], pb = geo[c];
-			const y0 = pa.y + H[k] + (specs[k].downFold != null ? inset : 0);
-			const y1 = pb.y - (specs[c].upFold != null ? inset : 0);
-			const x1 = pa.x + nodeW / 2, x2 = pb.x + nodeW / 2;
+			const pa = geo[k], pb = rel(geo[c], pa);
+			const y0 = H[k], y1 = pb.y;
+			const x1 = nodeW / 2, x2 = pb.x + nodeW / 2;
 			const dy = y1 - y0, co = Math.max(20, Math.abs(dy) * 0.4);
-			setEdge(k, c, `M ${x1} ${y0} C ${x1} ${y0 + co}, ${x2} ${y1 - co}, ${x2} ${y1}`, this._edgeClass(k, c, "child"));
+			setEdge(k, c, pa, `M ${x1} ${y0} C ${x1} ${y0 + co}, ${x2} ${y1 - co}, ${x2} ${y1}`, this._edgeClass(k, c, "child"));
 		}
+		const origin = {x: 0, y: 0};
 		for (const {from, to} of crossEdges)
-			setEdge(from, to, this._quoteCurve(geo[from], geo[to], H[from], H[to]), this._edgeClass(from, to, "cross"));
+			setEdge(from, to, geo[from], this._quoteCurve(origin, rel(geo[to], geo[from]), H[from], H[to]), this._edgeClass(from, to, "cross"));
 		for (const e of sidecarEdges) {
-			const d = e.side === "right" ? this._quoteCurve(geo[e.anchor], geo[e.key], H[e.anchor], H[e.key])
-				: this._quoteCurve(geo[e.key], geo[e.anchor], H[e.key], H[e.anchor]);
-			setEdge(e.anchor, e.key, d, this._edgeClass(e.anchor, e.key, "sidecar"));
+			const s = e.side === "right" ? e.anchor : e.key, t = e.side === "right" ? e.key : e.anchor;
+			setEdge(e.anchor, e.key, geo[s], this._quoteCurve(origin, rel(geo[t], geo[s]), H[s], H[t]), this._edgeClass(e.anchor, e.key, "sidecar"));
 		}
 		for (const key in old) if (!seen.has(key)) old[key].remove();
 	}
@@ -283,12 +315,14 @@ export class FlexForest {
 			const en = addedSet.has(it.a) ? it.a : (addedSet.has(it.b) ? it.b : null);
 			it.el.style.setProperty("--ff-d", en ? (ffd[en] || 0) : 0);
 		}
-		for (const k of removed) {
+		// all opacity reads (one style flush, after every fresh delay is written), then all writes
+		const unseen = removed.map(k => this._unseen(this.nodeEls[k]));
+		removed.forEach((k, i) => {
 			const g = this.nodeEls[k];
 			g.style.setProperty("--ff-d", ffd[k] || 0);
 			g.classList.add("leave");
-			this._fadeOut(g, k);
-		}
+			this._fadeOut(g, k, unseen[i]);
+		});
 		const maxDelay = Object.values(ffd).reduce((m, v) => Math.max(m, v), 0) * css.rate;
 		const settle = maxDelay + css.glide;
 		if (fit && !this.userMoved) {
@@ -308,16 +342,17 @@ export class FlexForest {
 		const cx = origin.__x + nodeW / 2, cy = origin.__y + origin.__h / 2;
 		const dist = (k) => { const g = this.nodeEls[k]; return Math.hypot(g.__x + nodeW / 2 - cx, g.__y + g.__h / 2 - cy); };
 		const maxD = leavers.reduce((m, k) => Math.max(m, dist(k)), 0);
+		const unseen = leavers.map(k => this._unseen(this.nodeEls[k]));   // every read before any write
 		for (const it of this.edgeItems) if (set.has(it.a) || set.has(it.b)) {
 			const lk = set.has(it.a) ? it.a : it.b;
 			it.el.style.setProperty("--ff-d", maxD - dist(lk));
 			it.el.classList.add("leave");
 		}
-		return Promise.all(leavers.map(k => {
+		return Promise.all(leavers.map((k, i) => {
 			const g = this.nodeEls[k];
 			g.style.setProperty("--ff-d", maxD - dist(k));
 			g.classList.add("leave");
-			return this._fadeOut(g, k);
+			return this._fadeOut(g, k, unseen[i]);
 		}));
 	}
 
@@ -325,8 +360,11 @@ export class FlexForest {
 	// cascade is the schedule; no timer re-derives it. An already-invisible leaver (still
 	// waiting out its own entry delay) exits at once -- a 0 -> 0 opacity change creates no
 	// transition, so there would be no transitionend to wait for.
-	_fadeOut(g, key) {
-		if (getComputedStyle(g).opacity === "0") { this._unobserve(g); g.remove(); delete this.nodeEls[key]; return Promise.resolve(); }
+	// `unseen` is read by the caller for the whole batch before any leaver is written, so N
+	// leavers cost one style flush rather than a write/read interleave per node.
+	_unseen(g) { return getComputedStyle(g).opacity === "0"; }
+	_fadeOut(g, key, unseen) {
+		if (unseen) { this._unobserve(g); g.remove(); delete this.nodeEls[key]; return Promise.resolve(); }
 		return new Promise((res) => g.addEventListener("transitionend", (e) => {
 			if (e.target !== g || e.propertyName !== "opacity") return;
 			this._unobserve(g); g.remove(); delete this.nodeEls[key];
@@ -348,10 +386,11 @@ export class FlexForest {
 	}
 
 	// ---------- node + edge drawing ----------
-	// A node's <g> persists across renders (so survivors glide and adds/removes ripple), so
-	// creation (the click handler, once) is split from fill (innards + class, every render).
+	// A node's box persists across renders (so survivors glide and adds/removes ripple), so
+	// creation (the click handler, once) is split from fill (card + class + tags, every render).
 	_makeNode(key) {
-		const g = this._el("g", {"data-key": key});
+		const g = document.createElement("div");
+		g.dataset.key = key;
 		g.addEventListener("click", (ev) => {
 			if (this._didDrag) return;
 			this.opts.onActivate(key, ev);
@@ -359,44 +398,39 @@ export class FlexForest {
 		return g;
 	}
 
-	_fillNode(g, key, h, spec) {
-		g.setAttribute("class", "node " + (spec.className || ""));
-		// A survivor whose card is unchanged keeps its painted DOM -- the DOM is the store
-		// (a playing video survives relayout; the ResizeObserver stays attached). Identity
-		// is contentKey -- the same key the measure cache already trusts -- plus the parts
-		// built outside the card: height, fold labels, the double box.
-		const o = g.__spec;
-		if (o && o.contentKey === spec.contentKey && g.__h === h && o.downFold === spec.downFold
-			&& o.upFold === spec.upFold && o.dbl === spec.dbl) return;
+	// A survivor whose card is unchanged keeps its painted DOM -- the DOM is the store (a
+	// playing video survives relayout). Identity is contentKey, the same key the height cache
+	// trusts. The box sizes to its card, so a height change needs no rebuild; the fold tags
+	// are siblings of the card, updated in place.
+	_fillNode(g, key, spec) {
+		this._setClass(g, "node " + (spec.className || ""));
+		if (g.__key !== spec.contentKey) {
+			g.__key = spec.contentKey;
+			const card = spec.content();
+			if (g.__card) g.__card.replaceWith(card); else g.prepend(card);
+			g.__card = card;
+		}
+		this._foldTag(g, key, "down", spec.downFold);
+		this._foldTag(g, key, "up", spec.upFold);
 		g.__spec = spec;
-		if (g.__content) this._ro.unobserve(g.__content);            // stop watching the card we're about to discard
-		g.replaceChildren();                                          // wipe innards (keeps the click handler on g)
-		this._el("rect", {width: this.config.nodeW, height: h}, g);   // box border/fill (CSS colours + rx)
-		if (spec.dbl) this._el("rect", {x: 3, y: 3, width: this.config.nodeW - 6, height: h - 6, class: "dbl"}, g);
-		const fo = this._el("foreignObject", {x: 0, y: 0, width: this.config.nodeW, height: h}, g);
-		const art = spec.el || spec.content();   // adopt the measured card; build only if the height was already cached
-		fo.appendChild(art);
-		art.__ffkey = key;
-		this._ro.observe(art);
-		g.__content = art;
-		if (spec.downFold != null) this._foldTag(g, key, "down", h, spec.downFold);
-		if (spec.upFold != null) this._foldTag(g, key, "up", 0, spec.upFold);
 	}
 
-	_unobserve(g) { if (g.__content) this._ro.unobserve(g.__content); }
+	_unobserve(g) { this._ro.unobserve(g); }
 
-	// A fold tag: an HTML pill in a 1x1 foreignObject pinned to the midpoint of the node's
-	// top/bottom edge; the tail points the way the fold eats the tree (down = subtree below
-	// hidden, up = ancestors above). The browser sizes the label and the cascade centres it
-	// and draws the tail (see .ctoggle in flexforest.css) -- no JS text metrics. Clicking
-	// reports to the app, which decides what to hide and re-issues update().
-	_foldTag(g, key, dir, y, label) {
-		const fo = this._el("foreignObject", {x: this.config.nodeW / 2, y, width: 1, height: 1, class: "ctfo"}, g);
-		const t = document.createElement("div");
-		t.className = "ctoggle " + dir;
-		t.textContent = label;
-		fo.appendChild(t);
-		t.addEventListener("click", (ev) => { ev.stopPropagation(); this.opts.onFold(key, dir); });
+	// A fold tag: an HTML pill pinned to the midpoint of the node's top/bottom edge; the tail
+	// points the way the fold eats the tree (down = subtree below hidden, up = ancestors
+	// above). The browser sizes the label and the cascade places it and draws the tail (see
+	// .ctoggle in flexforest.css) -- no JS text metrics. Clicking reports to the app, which
+	// decides what to hide and re-issues update(). label null/undefined = no tag.
+	_foldTag(g, key, dir, label) {
+		const tags = g.__tags ??= {};
+		let t = tags[dir];
+		if (label == null) { if (t) { t.remove(); delete tags[dir]; } return; }
+		if (!t) {
+			t = tags[dir] = this._div("ctoggle " + dir, g);
+			t.addEventListener("click", (ev) => { ev.stopPropagation(); this.opts.onFold(key, dir); });
+		}
+		if (t.textContent !== label) t.textContent = label;
 	}
 
 	// Quote/cross/sidecar edge from box s to box d. Leaves s in any direction, arrives within
@@ -432,15 +466,20 @@ export class FlexForest {
 	}
 
 	// ---------- in-place resize ----------
-	// A node's content grew/shrank (a card expanded): re-measure it, re-pack the retained
-	// scene, and glide everything to the new positions in one shot, rippling nothing.
-	_onResize(key) {
-		const g = this.nodeEls[key];
-		if (!g || !this._lastScene || g.classList.contains("leave")) return;
-		const fresh = g.__content.offsetHeight;
-		if (Math.abs(fresh - g.__h) < 1) return;
-		this._hcache[g.__spec.contentKey] = fresh;
-		this.update({...this._lastScene, origin: key, anchorKeys: [key], fit: true, collapseFirst: false});
+	// Node boxes grew/shrank (a card expanded): take the new heights straight off the observer's
+	// entries (no layout read), and re-pack the retained scene ONCE for the whole batch,
+	// gliding everything to the new positions in one shot, rippling nothing.
+	_onResize(entries) {
+		let key = null;
+		for (const e of entries) {
+			const k = e.target.dataset.key, g = this.nodeEls[k];
+			if (!g || g.classList.contains("leave")) continue;
+			const fresh = Math.round(e.borderBoxSize[0].blockSize);   // rounded like the measurer's offsetHeight
+			if (fresh === g.__h) continue;
+			this._hcache[g.__spec.contentKey] = fresh;
+			key ??= k;
+		}
+		if (key != null) this.update({...this._lastScene, origin: key, anchorKeys: [key], fit: true, collapseFirst: false});
 	}
 
 	// ---------- camera ----------
@@ -451,10 +490,13 @@ export class FlexForest {
 	// mid-flight is the one thing CSS can't hand back declaratively, so stopCam reads the
 	// animated matrix and re-writes it as the resting pose (the --lock read-back pattern).
 	applyTransform(ms = 0) {
-		this.scene.style.setProperty("--ff-cam", ms);
+		if (this.scene.style.getPropertyValue("--ff-cam") !== String(ms)) this.scene.style.setProperty("--ff-cam", ms);
 		this.scene.style.transform = `translate(${this.tx}px,${this.ty}px) scale(${this.scale})`;
 	}
+	// --ff-cam 0 means the last pose was written instantly, so tx/ty/scale already ARE the
+	// painted pose -- only a glide needs the (style-flushing) matrix read-back.
 	stopCam() {
+		if (this.scene.style.getPropertyValue("--ff-cam") === "0") return;
 		const m = new DOMMatrix(getComputedStyle(this.scene).transform);
 		this.tx = m.e; this.ty = m.f; this.scale = m.a;
 		this.applyTransform();
@@ -464,52 +506,41 @@ export class FlexForest {
 		this.applyTransform(ms);
 	}
 	fitTo(bounds, ms) {
-		const [minX, minY, maxX, maxY] = bounds;
+		const [minX, minY, maxX, maxY] = bounds, {margin, zoomMin, fitMax} = this.cam;
 		this.userMoved = false;
-		const rect = this.svg.getBoundingClientRect();
-		const w = maxX - minX, h = maxY - minY, margin = 40;
-		const ns = Math.max(0.05, Math.min((rect.width - margin) / w, (rect.height - margin) / h, 1.4));
-		const nx = (rect.width - w * ns) / 2 - minX * ns;
-		const ny = Math.max(margin / 2, (rect.height - h * ns) / 2) - minY * ns;
+		const {width, height} = this.rect;
+		const w = maxX - minX, h = maxY - minY;
+		const ns = Math.max(zoomMin, Math.min((width - margin) / w, (height - margin) / h, fitMax));
+		const nx = (width - w * ns) / 2 - minX * ns;
+		const ny = Math.max(margin / 2, (height - h * ns) / 2) - minY * ns;
 		this.animateTo(nx, ny, ns, ms);
 	}
 	// Bring a region (a subset's bounds) into view without refitting the whole forest: zoom out
 	// only if it doesn't fit at the current scale (never zoom in), then pan the minimum to seat
-	// it inside the margins -- so expanding a node scrolls down to its new children. Leaves
-	// userMoved untouched (only called while autofit is engaged).
+	// it inside the margins -- so expanding a node scrolls down to its new children, and a
+	// refocus pans just enough to show the post. Leaves userMoved untouched.
 	frameRegion(bounds, ms) {
-		const [minX, minY, maxX, maxY] = bounds;
-		const rect = this.svg.getBoundingClientRect(), m = 40;
+		const [minX, minY, maxX, maxY] = bounds, m = this.cam.margin;
+		const {width, height} = this.rect;
 		const w = maxX - minX, h = maxY - minY;
-		const ns = Math.min(this.scale, Math.min((rect.width - 2 * m) / w, (rect.height - 2 * m) / h, 1.4));
+		const ns = Math.min(this.scale, (width - 2 * m) / w, (height - 2 * m) / h);
 		if (ns < this.scale) {                            // too big at the current zoom: zoom out and centre it
-			const nx = (rect.width - w * ns) / 2 - minX * ns;
-			const ny = (rect.height - h * ns) / 2 - minY * ns;
+			const nx = (width - w * ns) / 2 - minX * ns;
+			const ny = (height - h * ns) / 2 - minY * ns;
 			this.animateTo(nx, ny, ns, ms);
 			return;
 		}
 		const x1 = minX * ns + this.tx, y1 = minY * ns + this.ty;   // fits at the current scale: pan minimally
 		const x2 = maxX * ns + this.tx, y2 = maxY * ns + this.ty;
 		let dx = 0, dy = 0;
-		if (x1 < m) dx = m - x1; else if (x2 > rect.width - m) dx = rect.width - m - x2;
-		if (y1 < m) dy = m - y1; else if (y2 > rect.height - m) dy = rect.height - m - y2;
+		if (x1 < m) dx = m - x1; else if (x2 > width - m) dx = width - m - x2;
+		if (y1 < m) dy = m - y1; else if (y2 > height - m) dy = height - m - y2;
 		if (dx || dy) this.animateTo(this.tx + dx, this.ty + dy, ns, ms);
 	}
-	// Pan just enough to bring a node fully into view; if already visible, do nothing.
-	panIntoView(key) {
-		const p = this.lastPos && this.lastPos[key];
-		if (!p) return;
-		const h = this.lastH[key], m = 40, rect = this.svg.getBoundingClientRect(), nodeW = this.config.nodeW;
-		const x1 = p.x * this.scale + this.tx, y1 = p.y * this.scale + this.ty;
-		const x2 = x1 + nodeW * this.scale, y2 = y1 + h * this.scale;
-		let dx = 0, dy = 0;
-		if (x1 < m) dx = m - x1; else if (x2 > rect.width - m) dx = rect.width - m - x2;
-		if (y1 < m) dy = m - y1; else if (y2 > rect.height - m) dy = rect.height - m - y2;
-		if (dx || dy) this.animateTo(this.tx + dx, this.ty + dy, this.scale);
-	}
+	panIntoView(key) { this.frameRegion(this._boundsOf([key], this.lastPos, this.lastH), this._cssTime("--ff-glide")); }
+	// Callers settle any glide first (stopCam), once per gesture -- not once per frame.
 	zoomAt(factor, px, py) {
-		this.stopCam();
-		const ns = Math.max(0.05, Math.min(3, this.scale * factor));
+		const ns = Math.max(this.cam.zoomMin, Math.min(this.cam.zoomMax, this.scale * factor));
 		this.tx = px - (px - this.tx) * (ns / this.scale);
 		this.ty = py - (py - this.ty) * (ns / this.scale);
 		this.scale = ns;
@@ -519,7 +550,7 @@ export class FlexForest {
 
 	// ---------- pointer interaction (mouse / touch / pen) ----------
 	_bindPointers() {
-		const svg = this.svg;
+		const root = this.root;
 		this._panning = false; this._didDrag = false;
 		this._startX = 0; this._startY = 0; this._startTx = 0; this._startTy = 0;
 		this._longPress = null;
@@ -528,13 +559,12 @@ export class FlexForest {
 		const cancelLong = () => { if (this._longPress) { clearTimeout(this._longPress); this._longPress = null; } };
 		const startPinch = () => {
 			const [a, b] = [...this._pointers.values()];
-			const rect = svg.getBoundingClientRect();
 			this._pinchDist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
-			this._pinchMx = (a.x + b.x) / 2 - rect.left;
-			this._pinchMy = (a.y + b.y) / 2 - rect.top;
+			this._pinchMx = (a.x + b.x) / 2 - this.rect.left;
+			this._pinchMy = (a.y + b.y) / 2 - this.rect.top;
 		};
 
-		svg.addEventListener("pointerdown", (e) => {
+		root.addEventListener("pointerdown", (e) => {
 			this.stopCam();
 			cancelLong();
 			this._pointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
@@ -543,10 +573,10 @@ export class FlexForest {
 			this._startX = e.clientX; this._startY = e.clientY; this._startTx = this.tx; this._startTy = this.ty;
 			const node = e.target.closest(".node");
 			this._panning = !node;
-			if (this._panning) svg.classList.add("grabbing");
+			if (this._panning) root.classList.add("grabbing");
 			else if (!(e.ctrlKey || e.metaKey || e.shiftKey) && !e.target.closest("a, button, .ctoggle")) {
 				const key = node.dataset.key;
-				this._longPress = setTimeout(() => { this._longPress = null; this._didDrag = true; this.opts.onActivate(key, {longPress: true}); }, 500);
+				this._longPress = setTimeout(() => { this._longPress = null; this._didDrag = true; this.opts.onActivate(key, {longPress: true}); }, this.cam.hold);
 			}
 		});
 		window.addEventListener("pointermove", (e) => {
@@ -554,9 +584,8 @@ export class FlexForest {
 			this._pointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
 			if (this._pointers.size >= 2) {
 				const [a, b] = [...this._pointers.values()];
-				const rect = svg.getBoundingClientRect();
 				const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
-				const mx = (a.x + b.x) / 2 - rect.left, my = (a.y + b.y) / 2 - rect.top;
+				const mx = (a.x + b.x) / 2 - this.rect.left, my = (a.y + b.y) / 2 - this.rect.top;
 				this.zoomAt(dist / this._pinchDist, mx, my);
 				this.tx += mx - this._pinchMx; this.ty += my - this._pinchMy;
 				this.applyTransform();
@@ -564,7 +593,7 @@ export class FlexForest {
 				this._didDrag = true;
 			} else {
 				const dx = e.clientX - this._startX, dy = e.clientY - this._startY;
-				if (Math.abs(dx) + Math.abs(dy) > 3) { this._didDrag = true; cancelLong(); }
+				if (Math.abs(dx) + Math.abs(dy) > this.cam.slop) { this._didDrag = true; cancelLong(); }
 				if (this._panning) { this.tx = this._startTx + dx; this.ty = this._startTy + dy; this.applyTransform(); this.userMoved = true; }
 			}
 		});
@@ -576,19 +605,28 @@ export class FlexForest {
 				this._panning = true; this._didDrag = true;
 				this._startX = p.x; this._startY = p.y; this._startTx = this.tx; this._startTy = this.ty;
 			} else if (this._pointers.size === 0) {
-				this._panning = false; svg.classList.remove("grabbing");
+				this._panning = false; root.classList.remove("grabbing");
 			}
 		};
 		window.addEventListener("pointerup", endPointer);
 		window.addEventListener("pointercancel", endPointer);
-		svg.addEventListener("wheel", (e) => {
+		// Zoom proportional to the wheel's travel, so a trackpad's stream of tiny deltas glides
+		// instead of firing a full step per event. Lines/pages normalise to pixels. A trackpad
+		// pinch arrives as ctrl+wheel and has its own rate, matched to the OS gesture's scale.
+		// (A touchscreen pinch never comes here: it is two pointers, tracked exactly above.)
+		root.addEventListener("wheel", (e) => {
 			e.preventDefault();
-			const rect = svg.getBoundingClientRect();
-			this.zoomAt(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX - rect.left, e.clientY - rect.top);
+			this.stopCam();
+			const px = e.deltaY * [1, 25, 500][e.deltaMode];
+			this.zoomAt(Math.exp(-px * (e.ctrlKey ? this.cam.pinch : this.cam.wheel)), e.clientX - this.rect.left, e.clientY - this.rect.top);
 		}, {passive: false});
 
-		// SVG box changed (resize, sidebar toggle): refit unless the user framed something or
-		// the ripple is still landing (a snap would cut across the animation).
-		new ResizeObserver(() => { if (!this.userMoved && performance.now() >= this._settleUntil && this.lastBounds) this.fitTo(this.lastBounds, 0); }).observe(svg);
+		// Root box changed (resize, sidebar toggle): re-read the viewport rect (layout is clean
+		// in an observer callback), then refit unless the user framed something or the ripple
+		// is still landing (a snap would cut across the animation).
+		new ResizeObserver(() => {
+			this.rect = root.getBoundingClientRect();
+			if (!this.userMoved && performance.now() >= this._settleUntil && this.lastBounds) this.fitTo(this.lastBounds, 0);
+		}).observe(root);
 	}
 }

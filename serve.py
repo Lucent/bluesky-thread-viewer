@@ -67,6 +67,10 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         return f
 
+    def address_string(self):
+        # behind the cloudflared tunnel client_address is the tunnel container; log the real client
+        return self.headers.get("Cf-Connecting-Ip", super().address_string())
+
     def end_headers(self):
         if getattr(self, "_tag", None):
             self.send_header("ETag", self._tag)
@@ -75,4 +79,4 @@ class Handler(SimpleHTTPRequestHandler):
         super().end_headers()
 
 
-ThreadingHTTPServer(("", 8000), functools.partial(Handler, directory="/site")).serve_forever()
+ThreadingHTTPServer(("", int(os.environ["PORT"])), functools.partial(Handler, directory="/site")).serve_forever()

@@ -1,8 +1,8 @@
-// Pure layout engine for the thread browser: build the visible subgraph from the
-// pinned threads, and pack the threads into a tidy forest with flextree. No DOM and
-// no text metrics -- node *heights* are measured by the browser (posts are HTML cards
-// now) and handed in. The data model is handed in by reference (initLayout). render()
-// measures, calls computeLayout, and draws; everything here stays testable under Node.
+// Pure layout layer for the thread browser: build the visible subgraph from the pinned
+// threads and describe it in flexforest's neutral vocabulary. No DOM and no text metrics --
+// the view measures the cards and packs; computeLayout packs the same description with
+// synthetic heights, so everything here stays testable under Node. The data model is
+// handed in by reference (initLayout).
 import { packForest } from "./flexforest/flexforest.js";
 
 // The live data model -- the same object references the page builds and mutates.
@@ -178,25 +178,28 @@ export function buildVisible(pins, focus) {
 }
 
 // ---------- forest packing ----------
-// Pack a built view into geometry by handing it to flexforest, the app-agnostic packer.
-// This is the one seam between thread vocabulary and the library: quote satellites become
-// left/right "sidecars" (incoming quotes left, outgoing right), in-tree quote edges become
-// generic cross-links (used for bridge alignment), and the page's post gaps become the
-// packer's config. heightOf(rk) gives a post's measured pixel height (the page measures the
-// HTML card; tests pass a synthetic function). Pure and deterministic given the model +
-// heights. The result keeps the page's names (tree/treeKids/satNodes/satPos/...) so render()
-// and the test are unchanged -- only the math moved out.
-export function computeLayout(view, heightOf) {
-	const {tree, quoteEdges, satNodes, satEdges, treeKids, grafts, displayRoots} = view;
-	const desc = {
-		nodes: tree,
-		children: treeKids,
-		roots: displayRoots,
-		crossEdges: quoteEdges,
-		sidecars: satNodes.map(s => ({key: s.rkey, anchor: s.anchor, side: s.dir === "in" ? "left" : "right"})),
+// The one seam between thread vocabulary and flexforest's neutral description: quote
+// satellites become left/right sidecars (incoming quotes left, outgoing right) with one
+// sidecar edge per quote link, in-tree quote edges become generic cross-links (used for
+// bridge alignment). The page hands exactly this to the view, and computeLayout packs
+// exactly this -- so the test guards the description the browser draws.
+export function describe(view) {
+	const side = (dir) => dir === "in" ? "left" : "right";
+	return {
+		nodes: view.tree,
+		children: view.treeKids,
+		roots: view.displayRoots,
+		crossEdges: view.quoteEdges,
+		sidecars: view.satNodes.map(s => ({key: s.rkey, anchor: s.anchor, side: side(s.dir)})),
+		sidecarEdges: view.satEdges.map(e => ({anchor: e.anchor, key: e.sat, side: side(e.dir)})),
 	};
-	const config = {nodeW: NODE_W, ...GAPS};
-	const {pos, sidecarPos, bounds} = packForest(desc, heightOf, config);
-	// sidecar keys are the satellite rkeys, so sidecarPos is satPos under the page's name.
+}
+
+// Pack a built view the way the page's view does. heightOf(rk) gives a post's pixel height
+// (the page measures the HTML card; tests pass a synthetic function). Pure and deterministic
+// given the model + heights. Sidecar keys are the satellite rkeys, so sidecarPos is satPos.
+export function computeLayout(view, heightOf) {
+	const {pos, sidecarPos, bounds} = packForest(describe(view), heightOf, {nodeW: NODE_W, ...GAPS});
+	const {tree, treeKids, grafts, quoteEdges, satNodes, satEdges} = view;
 	return {tree, treeKids, grafts, quoteEdges, satNodes, satEdges, pos, satPos: sidecarPos, bounds};
 }

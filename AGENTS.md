@@ -7,7 +7,7 @@ An interactive pan/zoom view of Bluesky threads: assembles a post's full reply t
 Single-developer craft, not a product built to spec. Lean, modern, no frameworks. The browser and its cascade are powerful engines we **leverage, never steamroll**.
 
 - **CSS is a logic/compute engine, not a paint layer.** Anything the cascade can read and act on — selection, mode, motion — lives in CSS; JS writes it. Durations/easings/rates/geometry constants are CSS custom properties and are the **source of truth**; JS reads them back only to compute what CSS can't (an SVG path). Never move into JS what CSS can own.
-- **The DOM is the state store.** The painted SVG is the truth for what's on screen; the data model (`INDEX`) is the truth for the data; the **hash** is the canonical, shareable truth for the view. Each fact has one home — no parallel structures restating another.
+- **The DOM is the state store.** The painted DOM is the truth for what's on screen; the data model (`INDEX`) is the truth for the data; the **hash** is the canonical, shareable truth for the view. Each fact has one home — no parallel structures restating another.
 - **No speculative error handling. No fallbacks. No feature detection.** Trust invariants and let impossible states crash loudly. Validate only at true boundaries (the API, the URL, user input). Newest JS/CSS available; no compat shims.
 - **Minimal, root-cause, no exceptions.** Do exactly the thing; add no code, counter-hacks, or guards. Fix the cause, not the symptom (e.g. the fold-memory bug was fixed in `pruneCollapsed`, not by bolting state onto the toggles). If the right implementation needs a special case, the abstraction is wrong. Kill dead code; don't fix it.
 - **Separate compute from apply.** `layout.js` is pure and Node-tested; `browse.html` does the DOM/fetch/IO. Pure functions compute and return; they don't also mutate the DOM.
@@ -18,9 +18,9 @@ Single-developer craft, not a product built to spec. Lean, modern, no frameworks
 
 ## Architecture
 
-- **`layout.js`** — the pure, DOM-free layer. `buildVisible` builds the visible subgraph from the pinned threads (quotes → connecting edges or beside-the-post satellites; noise/graft/ up-root semantics); `computeLayout` is the thin **adapter** that maps thread vocabulary onto flexforest's neutral description and calls `packForest`. No DOM, no text metrics — heights are measured by the view and handed in. Runs and is asserted under Node.
+- **`layout.js`** — the pure, DOM-free layer. `buildVisible` builds the visible subgraph from the pinned threads (quotes → connecting edges or beside-the-post satellites; noise/graft/ up-root semantics); `describe` is the one **adapter** that maps thread vocabulary onto flexforest's neutral description — the page hands it to the view, and `computeLayout` packs the same description for the test. No DOM, no text metrics — heights are measured by the view and handed in. Runs and is asserted under Node.
 - **`browse.html`** — the app: the `INDEX` data model, API fetch/normalize, post-card DOM (`buildPost`), hash routing, and the flexforest callbacks. It constructs the view with `layered: false` (threads are variable-height) and supplies `renderNode` / `nodeClass` / `edgeClass` / `onActivate` / `onFold`.
-- **`flexforest/`** — the submodule (see its AGENTS.md). Owns geometry, the SVG DOM, reconcile, the two motion timelines, camera, and pointers. This app never touches library internals except via the callbacks and `getElement`.
+- **`flexforest/`** — the submodule (see its AGENTS.md). Owns geometry, the node (HTML) and edge (SVG) DOM, reconcile, the two motion timelines, camera, and pointers. This app never touches library internals except via the callbacks and `getElement`.
 - **`test_layout.mjs`** — imports the real `layout.js` and replays ~1,600 views asserting zero box overlaps and zero inverted edges. Keep it green; it's the guard on the pure engine.
 
 ## Hash is the source of truth — and canonical

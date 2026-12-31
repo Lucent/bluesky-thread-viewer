@@ -1,13 +1,35 @@
+x-hardened: &hardened
+  read_only: true
+  cap_drop:
+    - ALL
+  tmpfs:
+    - /tmp
+
 services:
-  thread-browser:
-    image: thread-browser:latest
+  app:
+    <<: *hardened
+    image: thread-browser
+    init: true
+    build:
+      context: .
+      args:
+        BASE_ACCOUNT: ${BASE_ACCOUNT:?Set BASE_ACCOUNT in .env}
+        ARCHIVE_REFRESH: ${ARCHIVE_REFRESH:-manual}
+    environment:
+      - PORT=80
     restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 128
 
   tunnel:
-    image: cloudflare/cloudflared:latest
+    <<: *hardened
+    image: cloudflare/cloudflared
     restart: unless-stopped
     depends_on:
-      - thread-browser
+      - app
     command: tunnel run --token ${TUNNEL_TOKEN}
     environment:
       - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    pids_limit: 128
+    mem_limit: 256m

@@ -33,8 +33,8 @@ thread in or pull a satellite into the tree. It reads a local archive and shows 
 likes, metrics, or ranking. Layout uses the vendored
 [d3-flextree](https://github.com/Klortho/d3-flextree) (`flextree.js`).
 
-First get an archive directory with `./install.sh` then `./fetch.sh you.bsky.social`
-(above) — that produces the `did:plc:…` record folder the browser reads.
+The Docker build fetches the public repository for `BASE_ACCOUNT` directly. The
+host-side `install.sh` and `fetch.sh` utilities remain available for local analysis.
 
 ### Run locally (no Docker)
 
@@ -50,11 +50,11 @@ API/CDN at view time.
 ### Serve publicly (Docker + Cloudflare Tunnel)
 
 ```
-cp .env.example .env          # set ARCHIVE_DID=did:plc:xxxxxxxx (the folder name)
-                              # and TUNNEL_TOKEN=... (tunnel -> http://thread-browser:8000)
+cp .env.example .env          # set BASE_ACCOUNT and TUNNEL_TOKEN
+./build.sh
 docker compose up -d
 ```
 
-The container rebuilds `index.json` on start from the read-only repo mount and
-serves `browse.html` (plus the experimental `layout-lab.html`). Nothing is written
-back to the host, and `ARCHIVE_DID` is the only per-account configuration.
+The image fetches `BASE_ACCOUNT`, resolves its DID, builds the static index, and
+serves `browse.html` (plus the experimental `layout-lab.html`). `build.sh`
+refreshes the account even when the rest of the Docker build remains cached.
