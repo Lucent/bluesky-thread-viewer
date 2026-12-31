@@ -132,6 +132,7 @@
 	/* selection states last, so a ring always shows over any author/type colour */
 	.node.hit { --ring: var(--hit); --ring-w: 2.5px; --fill: color-mix(in srgb, var(--hit) 18%, Canvas); }
 	.node.focus { --fill: color-mix(in srgb, AccentColor 16%, Canvas); --ring: AccentColor; --ring-w: 2px; }
+	.node:focus-visible { --ring: AccentColor; --ring-w: 5px; }   /* where the keyboard is */
 	.node.root { --ring-w: 3.5px; }   /* a pinned thread root — ⌘-click to remove it */
 	/* a grafted quote-reply shortcut: a second, inner box — a gap of the node's own fill, then a quote-coloured line */
 	.node.graft { box-shadow: inset 0 0 0 3px var(--fill), inset 0 0 0 4px var(--quote); }
@@ -200,6 +201,7 @@
 	.edge { fill: none; stroke: var(--edge); stroke-width: 1.4; }
 	.edge.quoteedge { stroke: var(--quote); stroke-dasharray: 5 4; marker-end: url(#qarrow); }
 	.edge.graft { stroke: var(--quote); }
+	.edge.trail { stroke: AccentColor; stroke-width: 4; }
 
 	/* graph-area overlays: a shared chip look for the legend (bottom-left), the help
 	   text (bottom-right), and the Fit/theme controls (top corners). */
@@ -287,7 +289,7 @@
 				<path d="M12 4v16M4 12h16"/><path d="M9 7l3-3 3 3M9 17l3 3 3-3M7 9l-3 3 3 3M17 9l3 3-3 3"/>
 			</svg>
 		</button>
-		<div id="help">⌘/ctrl-click a quote to merge its thread; a bold root to remove it</div>
+		<div id="help">⌘/ctrl-click a quote to merge its thread; a bold root to remove it. Arrow keys move, Enter opens, Space folds</div>
 		<div id="legend">
 			<svg width="26" height="10"><line x1="0" y1="5" x2="26" y2="5" class="reply" stroke-width="1.4"/></svg> reply&nbsp;&nbsp;
 			<svg width="26" height="10"><line x1="0" y1="5" x2="26" y2="5" class="quote" stroke-width="1.4" stroke-dasharray="5 4"/></svg> quote&nbsp;&nbsp;
@@ -336,6 +338,7 @@ const UPCOLLAPSED = new Set(); // rkeys folded upward: their thread is re-rooted
 const APPVIEW = "https://public.api.bsky.app/xrpc";
 
 let FOCUS = null;
+let TRAIL = new Set();   // the focused post and every post it replies up through
 
 const $ = (s) => document.querySelector(s);
 const setStatus = (m) => { $("#status").textContent = m; };
@@ -723,18 +726,21 @@ function renderNode(rk) {
 	const e = INDEX[rk], m = currentView.meta[rk];
 	let downFold, upFold;
 	if (!m.sidecar && !m.graft) {
-		if (children[rk].length) downFold = COLLAPSED.has(rk) ? String(descendantCount(rk)) : "–";
-		if (e.p && INDEX[e.p]) upFold = UPCOLLAPSED.has(rk) ? String(descendantCount(localRoot(rk)) - descendantCount(rk)) : "–";
+		if (children[rk].length) downFold = COLLAPSED.has(rk)
+			? {text: String(descendantCount(rk)), name: "Show the replies below"} : {text: "–", name: "Hide the replies below"};
+		if (e.p && INDEX[e.p]) upFold = UPCOLLAPSED.has(rk)
+			? {text: String(descendantCount(localRoot(rk)) - descendantCount(rk)), name: "Show the posts above"} : {text: "–", name: "Hide the posts above"};
 	}
 	return {content: () => buildPost(rk, m.badge), className: nodeClass(rk),
 		contentKey: `${rk} ${m.badge} ${m.dir || ""}`, downFold, upFold};
 }
 
 // Edge class by kind: a structural edge into a grafted quote-reply is solid amber; quote
-// cross-links and sidecar links are dashed amber with an arrowhead; replies are plain.
+// cross-links and sidecar links are dashed amber with an arrowhead; replies are plain, the
+// ones leading from the thread's root to the focused post heavier.
 function edgeClass({to, kind}) {
-	return kind === "child" ? (currentView.meta[to] && currentView.meta[to].graft ? "edge graft" : "edge")
-		: "edge quoteedge";
+	if (kind !== "child") return "edge quoteedge";
+	return "edge" + (currentView.meta[to].graft ? " graft" : "") + (TRAIL.has(to) ? " trail" : "");
 }
 
 // A node was tapped (ev is {longPress:true} from a touch hold). The copy button and in-card
@@ -951,6 +957,8 @@ function toggleThread(rkey) {
 function render(focus, anchorOverride = null, collapseFirst = false) {
 	const prevFocus = FOCUS;             // captured before we overwrite, so the view can anchor against it
 	FOCUS = focus;
+	TRAIL = new Set();
+	for (let rk = focus; INDEX[rk]; rk = INDEX[rk].p) TRAIL.add(rk);
 	updateHeader(focus);                 // top-left reflects the focused author (both paths)
 	$("#hint").style.display = "none";
 

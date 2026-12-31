@@ -12,8 +12,9 @@
 //   - presence (opacity) ripples outward from the wave origin -- each node/edge carries a
 //     per-element --ff-d (its scene-px distance from the origin) and CSS turns that into
 //     its opacity delay. Entry is declarative (@starting-style fades a fresh element in by
-//     itself); exit is .leave, and a leaver removes itself when its fade's transitionend
-//     lands. The library never schedules the ripple with timers; the cascade does.
+//     itself); exit is .leave, on lines and nodes alike, and what left is removed once the
+//     view rests. No timers: the cascade is the schedule, and the view asks the browser
+//     when its transitions have finished.
 //     Durations/easing/rate live in flexforest.css and are the source of truth.
 //
 // Nodes are HTML (absolutely positioned boxes holding the app's card), and only the edges
@@ -35,12 +36,13 @@ export class FlexForest {
 	//               radius -- and sizes to the card. className = classes for the node box;
 	//               contentKey = measure/skip-rebuild cache key (it must cover everything that
 	//               changes the box's height, class-driven content included); downFold/upFold =
-	//               fold-tag label strings (omit for no tag).
-	//   nodeClass:  key -> string   (the node box class only; used by refresh() to restyle
+	//               fold tags, {text, name}: what the pill shows and what it does, in words
+	//               (omit for no tag).
+	//   nodeClass:  key -> string   (the node box class only; refresh() uses it and edgeClass to restyle
 	//               on focus/search changes without rebuilding content)
 	//   edgeClass:  ({from,to,kind}) -> string   (kind: "child"|"cross"|"sidecar")
-	//   onActivate: (key, ev)        a node was tapped (ev may be {longPress:true})
-	//   onFold:     (key, dir)       a fold tag was clicked (dir: "down"|"up")
+	//   onActivate: (key, ev)        a node was tapped, or Enter pressed on it (ev may be {longPress:true})
+	//   onFold:     (key, dir)       a fold tag was clicked, or Space (down) / Shift+Space (up) pressed
 	constructor(root, opts) {
 		this.root = root;
 		this.opts = opts;
@@ -50,9 +52,11 @@ export class FlexForest {
 		this.scene = this._div("ff-scene", root);
 		this.edgeLayer = this._el("svg", {class: "ff-edges"}, this.scene);
 		this.nodeLayer = this._div("ff-nodes", this.scene);
-		this.nodeEls = {};
-		this.edgeItems = [];
-		this._settleUntil = 0;   // when the in-flight ripple lands; gates the resize refit
+		this.nodeEls = {};       // what the scene shows; what is fading out waits in _leaving, by the same
+		this.edgeEls = {};       // keys, so a node wanted again mid-fade comes back as itself
+		this._leaving = {nodes: {}, edges: {}};
+		this._run = null;        // the update in motion; null at rest. Gates the resize refit
+		this._current = null;    // the one node in the tab order
 		this._lastScene = null;
 		this.lastPos = null; this.lastH = null; this.lastBounds = null;
 
@@ -80,6 +84,7 @@ export class FlexForest {
 		this._ro = new ResizeObserver((entries) => this._onResize(entries));
 
 		this._bindPointers();
+		this._bindKeys();
 	}
 
 	// ---------- small helpers ----------
@@ -107,9 +112,9 @@ export class FlexForest {
 	//           origin, anchorKeys:[key], fit?:bool (default true), collapseFirst?:bool,
 	//           fitKeys?:[key] (when autofit is engaged, frame just these -- e.g. an opened node
 	//           plus its new children -- instead of the whole forest) }
-	// Returns a Promise that settles when the animation is done.
-	update(scene) {
-		this._finalizeAnim();
+	// Returns a Promise that settles when the animation is done, or a newer update takes over.
+	async update(scene) {
+		const run = this._run = {};
 		this._lastScene = scene;
 		const {nodes, sidecars, origin, anchorKeys, fit = true, collapseFirst} = scene;
 
@@ -122,7 +127,7 @@ export class FlexForest {
 		const spec = (k) => {
 			if (k in specs) return;
 			const s = specs[k] = this.opts.renderNode(k);
-			s.box = this.nodeEls[k] || this.measurer.appendChild(this._makeNode(k));
+			s.box = this.nodeEls[k] || this._revive(k) || this.measurer.appendChild(this._makeNode(k));
 			this._fillNode(s.box, k, s);
 		};
 		for (const k of nodes) spec(k);
@@ -152,32 +157,79 @@ export class FlexForest {
 		}
 
 		// collapse choreography: fade the leavers out as a wave FIRST, then close the gap
-		// in one reflow -- survivors never glide through still-visible fading nodes. The
-		// sweep resolves when the last leaver's fade lands (each removes itself).
+		// in one reflow -- survivors never glide through still-visible fading nodes.
 		if (collapseFirst) {
 			const leavers = Object.keys(this.nodeEls).filter(k => !geo[k]);
 			if (leavers.length) {
-				this._settleUntil = Infinity;   // hold the refit gate through the sweep; _settle re-arms it
-				return this._leaveSweep(leavers, origin).then(() =>
-					this._settle(this._applyReconcile(scene, specs, H, geo, bounds)));
+				const from = this._distance(origin), far = Math.max(...leavers.map(from));
+				const delay = {};
+				for (const k of leavers) delay[k] = far - from(k);
+				for (const e of Object.values(this.edgeEls)) {
+					const k = e.__a in delay ? e.__a : e.__b;
+					if (k in delay) this._leaveEdge(e, delay[k]);
+				}
+				for (const k of leavers) this._leaveNode(k, delay[k]);
+				await this._still();
+				if (run !== this._run) return;
 			}
 		}
-		return this._settle(this._applyReconcile(scene, specs, H, geo, bounds));
+		this._applyReconcile(scene, specs, H, geo, bounds);
+		await this._still();
+		if (run !== this._run) return;
+		this._sweep();
+		this._run = null;
 	}
 
-	// The settle notification: when the slowest delayed fade + glide lands. Derived from
-	// the same cascade constants that scheduled it (the sanctioned read-back); nothing
-	// destructive hangs on it -- leavers remove themselves on their own transitionend.
-	_settle(ms) {
-		this._settleUntil = performance.now() + ms;
-		return new Promise((res) => setTimeout(res, ms));
+	// Resolves when nothing is gliding or fading. The browser knows what it started, waiting
+	// delays included, so nothing here restates a duration; a cancelled transition counts too.
+	_still() {
+		return Promise.allSettled(this.scene.getAnimations({subtree: true})
+			.filter(a => a.transitionProperty && a.effect.target.matches(".node, .edge")).map(a => a.finished));
 	}
 
-	// Recompute the class string for every painted node -- focus/search highlight changes --
+	// Leaving: out of the scene at once (no clicks, no focus, not found by key), faded by the
+	// cascade, removed by the sweep once the view rests.
+	_leaveNode(k, delay) {
+		const g = this._leaving.nodes[k] = this.nodeEls[k];
+		delete this.nodeEls[k];
+		this._ro.unobserve(g);
+		g.inert = true;
+		g.style.setProperty("--ff-d", delay);
+		g.classList.add("leave");
+	}
+	_leaveEdge(e, delay) {
+		const id = `${e.__a}|${e.__b}`;
+		this._leaving.edges[id] = e;
+		delete this.edgeEls[id];
+		e.style.setProperty("--ff-d", delay);
+		e.classList.add("leave");
+	}
+	// Wanted again before the sweep: the same box, its card intact, fades back in where it is.
+	_revive(k) {
+		const g = this._leaving.nodes[k];
+		if (!g) return;
+		delete this._leaving.nodes[k];
+		g.inert = false;
+		g.style.setProperty("--ff-d", 0);
+		this._ro.observe(g);
+		return this.nodeEls[k] = g;
+	}
+	_sweep() {
+		for (const gone of Object.values(this._leaving)) for (const id in gone) { gone[id].remove(); delete gone[id]; }
+	}
+	// Scene distance from the middle of a node, as key -> px: the radius of the presence wave.
+	_distance(origin) {
+		const mid = (k) => { const g = this.nodeEls[k]; return [g.__x + this.config.nodeW / 2, g.__y + g.__h / 2]; };
+		const [cx, cy] = mid(origin);
+		return (k) => { const [x, y] = mid(k); return Math.hypot(x - cx, y - cy); };
+	}
+
+	// Recompute the class string for every painted node and edge -- focus/search highlight changes --
 	// with no relayout, no measure, no content rebuild. Uses the cheap nodeClass callback
 	// rather than renderNode (whose card builder we don't need here).
 	refresh() {
 		for (const k in this.nodeEls) this._setClass(this.nodeEls[k], "node " + (this.opts.nodeClass(k) || ""));
+		for (const e of Object.values(this.edgeEls)) this._setClass(e, this.opts.edgeClass({from: e.__a, to: e.__b, kind: e.__kind}));
 	}
 	// Write-if-changed: re-setting an identical class or d still invalidates style (and a d
 	// re-parses its path), so a reconcile touches only what actually moved or restyled.
@@ -206,6 +258,7 @@ export class FlexForest {
 		const css = {rate: this._cssNum("--ff-rate"),
 			chase: this._cssNum("--ff-chase"), glide: this._cssTime("--ff-glide")};
 		const {nodes, sidecars, origin, fit = true} = scene;
+		const hadFocus = this.nodeLayer.contains(document.activeElement);
 		const items = [];
 		for (const k of nodes) items.push({k, x: geo[k].x, y: geo[k].y, h: H[k], spec: specs[k]});
 		for (const s of sidecars) items.push({k: s.key, x: geo[s.key].x, y: geo[s.key].y, h: H[s.key], spec: specs[s.key]});
@@ -224,7 +277,7 @@ export class FlexForest {
 			g.__x = i.x; g.__y = i.y; g.__h = i.h;
 		}
 
-		this._reconcileEdges(scene, geo, H);
+		const edges = this._reconcileEdges(scene, geo, H);
 		this.lastPos = geo; this.lastH = H; this.lastBounds = bounds;
 		// when the app names a subset to frame (an expand: the opened node + its new descendants),
 		// autofit targets that region instead of the whole tree
@@ -232,36 +285,41 @@ export class FlexForest {
 
 		// A wholly-unrelated swap (everything new) has no framing worth preserving; re-arm
 		// autofit and just build the new map, clearing the old at once.
-		const replace = added.length > 0 && removed.length > 0;
-		if (replace && added.length === items.length) {
+		if (removed.length && added.length === items.length) {
 			this.userMoved = false;
-			this._dropLeavers(removed);
-			return this._stagger(added, [], origin, false, bounds, fit, fitBounds, css);
+			for (const k of removed) this._leaveNode(k, 0);
+			for (const e of edges.gone) this._leaveEdge(e, 0);
+			this._sweep();
+			removed.length = edges.gone.length = 0;
 		}
-		return this._stagger(added, removed, origin, replace, bounds, fit, fitBounds, css);
+		this._stagger(added, removed, edges, origin, bounds, fit, fitBounds, css);
+
+		// one node is in the tab order; focus lost with a leaver moves to the wave's origin
+		const held = document.activeElement;
+		if (!this.nodeEls[this._current]) this._setCurrent(this.nodeEls[origin] ? origin : scene.roots[0]);
+		if (hadFocus && !(held.isConnected && held.closest(".node") && !held.closest("[inert]"))) this.nodeEls[this._current].focus({preventScroll: true});
 	}
 
 	_reconcileEdges(scene, geo, H) {
 		const {children, crossEdges, sidecarEdges} = scene;
 		const nodeW = this.config.nodeW;
-		const old = {};
-		for (const it of this.edgeItems) old[`${it.a}|${it.b}`] = it.el;
-		const seen = new Set();
-		this.edgeItems = [];
+		const old = this.edgeEls, fresh = [];
+		this.edgeEls = {};
 		// Each path rides its source node's translate (o) and its d is drawn relative to it --
 		// a subtree that moves rigidly re-writes no d at all, it just glides (see .edge).
-		const setEdge = (a, b, o, d, cls) => {
+		const setEdge = (a, b, o, d, kind) => {
 			const key = `${a}|${b}`, t = `translate(${o.x}px,${o.y}px)`;
-			seen.add(key);
+			const cls = this.opts.edgeClass({from: a, to: b, kind});
 			let p = old[key];
-			const fresh = !p;
-			if (fresh) p = this._el("path", {d, class: cls}, this.edgeLayer);
+			if (!p && (p = this._leaving.edges[key])) { delete this._leaving.edges[key]; p.style.setProperty("--ff-d", 0); }
+			if (!p) fresh.push(p = this._el("path", {d, class: cls}, this.edgeLayer));
 			else {
 				if (p.getAttribute("d") !== d) p.setAttribute("d", d);
 				this._setClass(p, cls);
 			}
 			if (p.__t !== t) p.style.transform = p.__t = t;   // the expando, not style.transform, which reserializes
-			this.edgeItems.push({el: p, a, b, fresh});
+			p.__a = a; p.__b = b; p.__kind = kind;
+			this.edgeEls[key] = p;
 		};
 		// rounded, so anchor-shift float noise on a rigid move can't spell the same d differently
 		const r2 = (v) => Math.round(v * 100) / 100;
@@ -275,113 +333,44 @@ export class FlexForest {
 			const y0 = H[k], y1 = pb.y;
 			const x1 = nodeW / 2, x2 = pb.x + nodeW / 2;
 			const dy = y1 - y0, co = Math.max(20, Math.abs(dy) * 0.4);
-			setEdge(k, c, pa, `M ${x1} ${y0} C ${x1} ${y0 + co}, ${x2} ${y1 - co}, ${x2} ${y1}`, this._edgeClass(k, c, "child"));
+			setEdge(k, c, pa, `M ${x1} ${y0} C ${x1} ${y0 + co}, ${x2} ${y1 - co}, ${x2} ${y1}`, "child");
 		}
 		const origin = {x: 0, y: 0};
 		for (const {from, to} of crossEdges)
-			setEdge(from, to, geo[from], this._quoteCurve(origin, rel(geo[to], geo[from]), H[from], H[to]), this._edgeClass(from, to, "cross"));
+			setEdge(from, to, geo[from], this._quoteCurve(origin, rel(geo[to], geo[from]), H[from], H[to]), "cross");
 		for (const e of sidecarEdges) {
 			const s = e.side === "right" ? e.anchor : e.key, t = e.side === "right" ? e.key : e.anchor;
-			setEdge(e.anchor, e.key, geo[s], this._quoteCurve(origin, rel(geo[t], geo[s]), H[s], H[t]), this._edgeClass(e.anchor, e.key, "sidecar"));
+			setEdge(e.anchor, e.key, geo[s], this._quoteCurve(origin, rel(geo[t], geo[s]), H[s], H[t]), "sidecar");
 		}
-		for (const key in old) if (!seen.has(key)) old[key].remove();
+		return {fresh, gone: Object.keys(old).filter(key => !this.edgeEls[key]).map(key => old[key])};
 	}
-	_edgeClass(from, to, kind) { return this.opts.edgeClass ? this.opts.edgeClass({from, to, kind}) : "edge"; }
 
 	// ---------- the presence ripple (CSS-scheduled) ----------
-	// Writes a per-node --ff-d (effective scene distance from the origin); the cascade turns
+	// Writes a per-element --ff-d (effective scene distance from the origin); the cascade turns
 	// it into each element's opacity delay -- fresh elements fade in via @starting-style,
-	// leavers fade out via .leave and remove themselves when the fade lands. Removals
-	// retract leaves-first, builds grow outward trailing the destroy by --ff-chase; a full
-	// swap clears centre-first. Returns the settle time for the caller's notification.
-	_stagger(added, removed, originKey, replace, bounds, fit, fitBounds, css) {
-		const nodeW = this.config.nodeW;
-		const origin = this.nodeEls[originKey] || this.nodeEls[added[0]] || this.nodeEls[removed[0]];
-		const ffd = {};
-		if (origin) {
-			const cx = origin.__x + nodeW / 2, cy = origin.__y + origin.__h / 2;
-			const dist = (k) => { const g = this.nodeEls[k]; return Math.hypot(g.__x + nodeW / 2 - cx, g.__y + g.__h / 2 - cy); };
-			const maxRem = removed.reduce((m, k) => Math.max(m, dist(k)), 0);
-			for (const k of removed) ffd[k] = replace ? dist(k) : (maxRem - dist(k));
-			const buildBase = removed.length ? css.chase / css.rate : 0;   // chase, expressed in distance units
-			for (const k of added) ffd[k] = buildBase + dist(k);
-			const vals = Object.values(ffd);
-			if (vals.length) { const m = vals.reduce((a, b) => Math.min(a, b), Infinity); for (const k in ffd) ffd[k] -= m; }   // earliest starts now
+	// leavers fade out via .leave. Removals retract leaves-first, builds grow outward trailing
+	// the destroy by --ff-chase; where some nodes replace others, the old clear centre-first.
+	_stagger(added, removed, {fresh, gone}, originKey, bounds, fit, fitBounds, css) {
+		const delay = {};
+		if (added.length || removed.length) {
+			const from = this._distance([originKey, added[0], removed[0]].find(k => this.nodeEls[k]));
+			const far = Math.max(0, ...removed.map(from));
+			for (const k of removed) delay[k] = added.length ? from(k) : far - from(k);
+			const chase = removed.length ? css.chase / css.rate : 0;   // expressed in distance units
+			for (const k of added) delay[k] = chase + from(k);
+			const first = Math.min(...Object.values(delay));           // earliest starts now
+			for (const k in delay) delay[k] -= first;
 		}
-		const addedSet = new Set(added);
-		for (const k of added) this.nodeEls[k].style.setProperty("--ff-d", ffd[k] || 0);
-		// new edges fade in after whichever endpoint they wait on
-		for (const it of this.edgeItems) if (it.fresh) {
-			const en = addedSet.has(it.a) ? it.a : (addedSet.has(it.b) ? it.b : null);
-			it.el.style.setProperty("--ff-d", en ? (ffd[en] || 0) : 0);
-		}
-		// all opacity reads (one style flush, after every fresh delay is written), then all writes
-		const unseen = removed.map(k => this._unseen(this.nodeEls[k]));
-		removed.forEach((k, i) => {
-			const g = this.nodeEls[k];
-			g.style.setProperty("--ff-d", ffd[k] || 0);
-			g.classList.add("leave");
-			this._fadeOut(g, k, unseen[i]);
-		});
-		const maxDelay = Object.values(ffd).reduce((m, v) => Math.max(m, v), 0) * css.rate;
-		const settle = maxDelay + css.glide;
-		if (fit && !this.userMoved) {
-			if (fitBounds) this.frameRegion(fitBounds, settle);   // frame just the opened subset
-			else if (bounds) this.fitTo(bounds, settle);          // frame the whole forest
-		}
-		return settle;
-	}
-
-	// Fade a set of nodes (and the edges touching them) out as a wave, outer-first around
-	// an origin. Resolves when every leaver's fade has landed (each removes itself); the
-	// caller then reflows the survivors. The faded edges sit at opacity 0 until the
-	// reconcile's edge diff drops them.
-	_leaveSweep(leavers, originKey) {
-		const set = new Set(leavers), nodeW = this.config.nodeW;
-		const origin = this.nodeEls[originKey];
-		const cx = origin.__x + nodeW / 2, cy = origin.__y + origin.__h / 2;
-		const dist = (k) => { const g = this.nodeEls[k]; return Math.hypot(g.__x + nodeW / 2 - cx, g.__y + g.__h / 2 - cy); };
-		const maxD = leavers.reduce((m, k) => Math.max(m, dist(k)), 0);
-		const unseen = leavers.map(k => this._unseen(this.nodeEls[k]));   // every read before any write
-		for (const it of this.edgeItems) if (set.has(it.a) || set.has(it.b)) {
-			const lk = set.has(it.a) ? it.a : it.b;
-			it.el.style.setProperty("--ff-d", maxD - dist(lk));
-			it.el.classList.add("leave");
-		}
-		return Promise.all(leavers.map((k, i) => {
-			const g = this.nodeEls[k];
-			g.style.setProperty("--ff-d", maxD - dist(k));
-			g.classList.add("leave");
-			return this._fadeOut(g, k, unseen[i]);
-		}));
-	}
-
-	// A leaver owns its own exit: it removes itself the moment its opacity fade lands. The
-	// cascade is the schedule; no timer re-derives it. An already-invisible leaver (still
-	// waiting out its own entry delay) exits at once -- a 0 -> 0 opacity change creates no
-	// transition, so there would be no transitionend to wait for.
-	// `unseen` is read by the caller for the whole batch before any leaver is written, so N
-	// leavers cost one style flush rather than a write/read interleave per node.
-	_unseen(g) { return getComputedStyle(g).opacity === "0"; }
-	_fadeOut(g, key, unseen) {
-		if (unseen) { this._unobserve(g); g.remove(); delete this.nodeEls[key]; return Promise.resolve(); }
-		return new Promise((res) => g.addEventListener("transitionend", (e) => {
-			if (e.target !== g || e.propertyName !== "opacity") return;
-			this._unobserve(g); g.remove(); delete this.nodeEls[key];
-			res();
-		}));
-	}
-
-	_dropLeavers(list) { for (const k of list) { const g = this.nodeEls[k]; if (g) { this._unobserve(g); g.remove(); delete this.nodeEls[k]; } } }
-
-	// Settle any in-flight animation before a new reconcile: in-flight leavers exit now
-	// (removal cancels their transitions, so the pending transitionend removals die with
-	// them). Entering elements need nothing -- an interrupted fade-in just keeps fading on
-	// the surviving element.
-	_finalizeAnim() {
-		for (const k in this.nodeEls) {
-			const g = this.nodeEls[k];
-			if (g.classList.contains("leave")) { this._unobserve(g); g.remove(); delete this.nodeEls[k]; }
+		// a line waits on whichever end is itself arriving or leaving
+		const wait = (e) => delay[e.__a] ?? delay[e.__b] ?? 0;
+		for (const k of added) this.nodeEls[k].style.setProperty("--ff-d", delay[k]);
+		for (const e of fresh) e.style.setProperty("--ff-d", wait(e));
+		for (const e of gone) this._leaveEdge(e, wait(e));
+		for (const k of removed) this._leaveNode(k, delay[k]);
+		if (fit && !this.userMoved) {   // the camera lands with the last fade
+			const ms = Math.max(0, ...Object.values(delay)) * css.rate + css.glide;
+			if (fitBounds) this.frameRegion(fitBounds, ms);   // frame just the opened subset
+			else this.fitTo(bounds, ms);                      // frame the whole forest
 		}
 	}
 
@@ -391,6 +380,7 @@ export class FlexForest {
 	_makeNode(key) {
 		const g = document.createElement("div");
 		g.dataset.key = key;
+		g.tabIndex = -1;
 		g.addEventListener("click", (ev) => {
 			if (this._didDrag) return;
 			this.opts.onActivate(key, ev);
@@ -415,22 +405,24 @@ export class FlexForest {
 		g.__spec = spec;
 	}
 
-	_unobserve(g) { this._ro.unobserve(g); }
-
-	// A fold tag: an HTML pill pinned to the midpoint of the node's top/bottom edge; the tail
+	// A fold tag: a button, pinned to the midpoint of the node's top/bottom edge; the tail
 	// points the way the fold eats the tree (down = subtree below hidden, up = ancestors
 	// above). The browser sizes the label and the cascade places it and draws the tail (see
 	// .ctoggle in flexforest.css) -- no JS text metrics. Clicking reports to the app, which
-	// decides what to hide and re-issues update(). label null/undefined = no tag.
-	_foldTag(g, key, dir, label) {
+	// decides what to hide and re-issues update(). It stays out of the tab order: Space on the
+	// node does the same, and a big tree would otherwise put hundreds of stops in Tab's way.
+	_foldTag(g, key, dir, tag) {
 		const tags = g.__tags ??= {};
 		let t = tags[dir];
-		if (label == null) { if (t) { t.remove(); delete tags[dir]; } return; }
+		if (!tag) { if (t) { t.remove(); delete tags[dir]; } return; }
 		if (!t) {
-			t = tags[dir] = this._div("ctoggle " + dir, g);
+			t = tags[dir] = g.appendChild(document.createElement("button"));
+			t.className = "ctoggle " + dir;
+			t.tabIndex = -1;
 			t.addEventListener("click", (ev) => { ev.stopPropagation(); this.opts.onFold(key, dir); });
 		}
-		if (t.textContent !== label) t.textContent = label;
+		if (t.textContent !== tag.text) t.textContent = tag.text;
+		t.ariaLabel = t.title = tag.name;
 	}
 
 	// Quote/cross/sidecar edge from box s to box d. Leaves s in any direction, arrives within
@@ -473,7 +465,7 @@ export class FlexForest {
 		let key = null;
 		for (const e of entries) {
 			const k = e.target.dataset.key, g = this.nodeEls[k];
-			if (!g || g.classList.contains("leave")) continue;
+			if (g !== e.target) continue;
 			const fresh = Math.round(e.borderBoxSize[0].blockSize);   // rounded like the measurer's offsetHeight
 			if (fresh === g.__h) continue;
 			this._hcache[g.__spec.contentKey] = fresh;
@@ -548,6 +540,55 @@ export class FlexForest {
 		this.userMoved = true;
 	}
 
+	// ---------- keyboard ----------
+	// Arrows walk the drawn tree: up to the parent, down to the first child, left and right to
+	// the nearest box alongside, whether sibling, cousin or sidecar. Enter activates; Space
+	// folds below, Shift+Space above.
+	_bindKeys() {
+		this.root.addEventListener("keydown", (e) => {
+			const box = e.target.closest(".node"), key = box?.dataset.key;
+			if (!box || e.altKey || e.target.closest("video")) return;
+			if (e.key.startsWith("Arrow")) {
+				if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+				e.preventDefault();
+				this.nodeEls[this._beside(key, e.key.slice(5))]?.focus({preventScroll: true});
+			} else if (e.target === box && e.key === "Enter") this.opts.onActivate(key, e);
+			else if (e.target === box && e.key === " ") {
+				e.preventDefault();
+				const dir = e.shiftKey ? "up" : "down";
+				if (box.__tags[dir]) this.opts.onFold(key, dir);
+			}
+		});
+		// Focus reaching a node by keyboard brings it into view; a click is already there.
+		this.root.addEventListener("focusin", (e) => {
+			const box = e.target.closest(".node");
+			if (!box) return;
+			this._setCurrent(box.dataset.key);
+			if (e.target.matches(":focus-visible")) this.panIntoView(box.dataset.key);
+		});
+	}
+	_setCurrent(key) {
+		if (this.nodeEls[this._current]) this.nodeEls[this._current].tabIndex = -1;
+		this._current = key;
+		this.nodeEls[key].tabIndex = 0;
+	}
+	_beside(key, dir) {
+		const {children, sidecars} = this._lastScene;
+		if (dir === "Up" || dir === "Down") {
+			const me = sidecars.find(s => s.key === key);
+			if (!me) return dir === "Down" ? children[key][0] : Object.keys(children).find(k => children[k].includes(key));
+			const stack = sidecars.filter(s => s.anchor === me.anchor && s.side === me.side);
+			return stack[stack.indexOf(me) + (dir === "Down" ? 1 : -1)]?.key;
+		}
+		const me = this.nodeEls[key], sign = dir === "Right" ? 1 : -1;
+		let best, near = Infinity;
+		for (const k in this.nodeEls) {
+			const g = this.nodeEls[k], dx = (g.__x - me.__x) * sign;
+			if (dx > 0 && dx < near && g.__y < me.__y + me.__h && me.__y < g.__y + g.__h) { near = dx; best = k; }
+		}
+		return best;
+	}
+
 	// ---------- pointer interaction (mouse / touch / pen) ----------
 	_bindPointers() {
 		const root = this.root;
@@ -574,7 +615,7 @@ export class FlexForest {
 			const node = e.target.closest(".node");
 			this._panning = !node;
 			if (this._panning) root.classList.add("grabbing");
-			else if (!(e.ctrlKey || e.metaKey || e.shiftKey) && !e.target.closest("a, button, .ctoggle")) {
+			else if (!(e.ctrlKey || e.metaKey || e.shiftKey) && !e.target.closest("a, button")) {
 				const key = node.dataset.key;
 				this._longPress = setTimeout(() => { this._longPress = null; this._didDrag = true; this.opts.onActivate(key, {longPress: true}); }, this.cam.hold);
 			}
@@ -626,7 +667,7 @@ export class FlexForest {
 		// is still landing (a snap would cut across the animation).
 		new ResizeObserver(() => {
 			this.rect = root.getBoundingClientRect();
-			if (!this.userMoved && performance.now() >= this._settleUntil && this.lastBounds) this.fitTo(this.lastBounds, 0);
+			if (!this.userMoved && !this._run && this.lastBounds) this.fitTo(this.lastBounds, 0);
 		}).observe(root);
 	}
 }

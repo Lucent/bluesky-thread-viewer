@@ -26,9 +26,13 @@ The app supplies, per node key: a **content builder** (`content()` returns the f
 Two independent timelines per render; do not conflate them:
 
 - **Position (reflow): one synchronized shot, no delay.** Every survivor's `transform` and every edge's `d` are written in one pass and glide together via the CSS transitions, anchored on a chosen survivor so unchanged subtrees don't move. This is the continuity. The camera is on this timeline too: the scene transform is a CSS transition (`--ff-cam` carries each move's duration, 0 while a pointer drags), and JS reads the computed matrix back only to freeze a glide mid-flight.
-- **Presence (create/destroy): a ripple.** Only opacity is staggered — JS writes a per-node `--ff-d` (scene-px distance from the wave origin) and CSS turns it into the opacity delay. Entry is declarative (`@starting-style`); exit is `.leave`, and each leaver removes itself when its fade's `transitionend` lands.
+- **Presence (create/destroy): a ripple.** Only opacity is staggered — JS writes a per-node `--ff-d` (scene-px distance from the wave origin) and CSS turns it into the opacity delay. Entry is declarative (`@starting-style`); exit is `.leave`, on lines and nodes alike. A leaver is inert at once, comes back as itself if it's wanted again mid-fade, and is swept out when the view rests.
 
-**The delay lands on opacity only, never on transform.** That split is structural, not stylistic — it's what makes reflow instant-and-together while appearance ripples. All timing (`--ff-glide`, `--ff-fade`, `--ff-rate`, `--ff-chase`) and the camera tuning live in `flexforest.css`. The library never schedules the ripple with timers; the cascade does, and reports back (`transitionend`) when it's done.
+**The delay lands on opacity only, never on transform.** That split is structural, not stylistic — it's what makes reflow instant-and-together while appearance ripples. All timing (`--ff-glide`, `--ff-fade`, `--ff-rate`, `--ff-chase`) and the camera tuning live in `flexforest.css`. The library never schedules the ripple with timers; the cascade does, and `getAnimations()` says when it's done. Reduced motion shortens the durations to 1 ms and changes no code path.
+
+## Keyboard
+
+One node at a time is in the tab order. Arrows walk the drawn tree, Enter activates, Space folds below and Shift+Space above. Fold tags are buttons kept out of the tab order. The app names each fold in words, since the pill only shows a count.
 
 ## Files
 

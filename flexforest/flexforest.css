@@ -33,6 +33,11 @@
 	--ff-slop: 3px;            /* pointer travel before a press becomes a drag */
 }
 
+/* Asked for less motion: everything still lands through the same cascade, too fast to see. */
+@media (prefers-reduced-motion: reduce) {
+	:root { --ff-glide: 1ms; --ff-fade: 1ms; --ff-rate: .001; --ff-chase: 0; }
+}
+
 /* Per-element motion state is registered non-inheriting: a write on the scene or a node
    restyles that element alone, not every card beneath it (a pan writes --ff-cam per frame). */
 @property --ff-d { syntax: "<number>"; inherits: false; initial-value: 0; }
@@ -50,7 +55,7 @@
                     opacity var(--ff-fade) ease calc(var(--ff-d) * var(--ff-rate) * 1ms); }
 /* Entry is declarative: a freshly inserted node or edge starts transparent and fades in
    after its own delay -- no class, no scheduled frame. Exit is .leave, the same resting
-   transparency; the view removes the element when the fade's transitionend lands. */
+   transparency; the view removes the element once everything has come to rest. */
 @starting-style { .node, .edge { opacity: 0; } }
 .node.leave, .edge.leave { opacity: 0; }
 
@@ -64,8 +69,10 @@
    stays rastered at its old scale (blurry text); dropping it re-rasters crisp at rest. */
 .ff-graph.grabbing .ff-scene { will-change: transform; }
 
-/* Camera surface: the root clips the scene and takes every gesture (touch-action:none). */
-.ff-graph { position: relative; overflow: hidden; touch-action: none; cursor: grab; }
+/* Camera surface: the root clips the scene and takes every gesture (touch-action:none).
+   Clipped, not hidden: focus landing on an off-screen link can scroll a hidden box, and the
+   camera is the only thing that may move the scene. */
+.ff-graph { position: relative; overflow: clip; touch-action: none; cursor: grab; }
 .ff-graph.grabbing { cursor: grabbing; user-select: none; }   /* set on pointerdown, before mousedown's default would anchor a selection the drag then sweeps across every card */
 /* During a pan, content must not eat the drag as a click. */
 .ff-graph.grabbing .node { pointer-events: none; }
@@ -95,6 +102,7 @@
 .ctoggle {
 	--b: 1.2px; --tail: 6px;
 	position: absolute; left: 50%; width: max-content; transform: translate(-50%, -50%);
+	margin: 0; font-family: inherit;
 	padding: 1px 6px; border: var(--b) solid; border-radius: 5px;
 	line-height: 12px; text-align: center; cursor: pointer; user-select: none;
 }
