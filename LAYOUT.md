@@ -7,13 +7,10 @@ host.
 
 ## Files
 
-- `browse.html` — the page: styles, post-card HTML, SVG rendering, interaction, fetch,
-  and URL/hash routing. One inline ES module.
-- `layout.js` — the pure layout engine (no DOM): visible-subgraph construction and the
-  flextree forest packing. Takes the data model by reference and a height lookup;
-  returns geometry.
-- `flextree.js` — vendored d3-flextree (van der Ploeg non-layered tidy tree), converted
-  from UMD to an ES module. No runtime dependencies.
+- `browse.html` — the page: styles, post-card HTML, fetch, and URL/hash routing. One inline ES module.
+- `layout.js` — the pure layer (no DOM): builds the visible subgraph and describes it to
+  flexforest. Takes the data model by reference.
+- `flexforest/` — the drawing and packing library.
 - `thread_browser.py` — builds `index.json` from a local `.car` archive. Pure stdlib.
 - `test_layout.mjs` — imports the real engine and asserts layout invariants.
 
@@ -36,25 +33,24 @@ rkey.
 
 ## Layout
 
-The packing is **d3-flextree** — van der Ploeg's *non-layered tidy tree* (Software:
-Practice and Experience, 2014), the variable-size successor to Reingold–Tilford (1981)
-and the linear-time Walker/Buchheim–Jünger–Leipert line (2002). Properties:
+Each tree is a *non-layered tidy tree* (van der Ploeg, Software: Practice and Experience,
+2014), the variable-size successor to Reingold–Tilford (1981). Properties:
 
 - **Tidy.** Parents centered over children; isomorphic subtrees drawn identically;
   minimum width; no node overlaps.
 - **Non-layered.** A child sits a fixed gap below its parent's actual bottom, not on a
   global per-depth row. Posts have variable height, so rows would clip or waste space.
-- **Linear time.** Contour tracking with threads and modifier/shift aggregation: subtree
-  separation is computed without re-walking, displacements applied in one pass.
+- **Outlines.** Each subtree carries its left and right outline, so siblings are set as
+  close as those allow without walking the posts again.
 
-On top of the library:
+On top of that:
 
 - **Measured heights.** Each post renders once in an offscreen HTML card; its pixel
-  height feeds flextree's `nodeSize`. Measuring (DOM) is separated from packing (pure),
+  height feeds the packing. Measuring (DOM) is separated from packing (pure),
   so the engine runs and tests under Node.
 - **Satellite gutters.** Quotes and quoted-by posts sit in left/right gutters. Their
-  width is folded into the node's reserved footprint (`allocW`), so flextree's own
-  contour separation keeps neighboring subtrees clear of them — collision avoidance for
+  width is folded into the node's reserved footprint (`allocW`), so the
+  separation of outlines keeps neighboring subtrees clear of them — collision avoidance for
   satellites falls out of the tidy-tree machinery, with no separate pass.
 - **Forest tuck.** Multiple pinned threads are each laid out, then packed side by side
   against a y-binned right-edge skyline: a new thread slides left until its left contour
@@ -70,15 +66,14 @@ trees: `test_layout.mjs` replays 1,586 views (single, merged, up-folded) and ass
 zero box overlaps and zero inverted edges via AABB tests.
 
 Merging keeps each thread upright. Inverting a bridged thread's ancestors (mirroring them
-upward) was rejected: flextree reserves space one-directionally, so an up-mirrored branch
+upward) was rejected: the packing reserves space one-directionally, so an up-mirrored branch
 lands on the focus thread — measured to collide in 168 of 611 merges.
 
 ## Rendering
 
-A post is an HTML `<article>` inside an SVG `<foreignObject>`. The browser wraps the
-text, lays out images/cards/video, and reports the height. SVG draws only the box rect
-(border/fill, color variants), the edges (bezier paths; quotes dashed with an arrowhead),
-and the fold toggles. This keeps the SVG node count to a handful per post.
+A post is an HTML `<article>` in an absolutely placed box. The browser wraps the text,
+lays out images/cards/video, and reports the height. One SVG layer behind the boxes draws
+the edges: bezier paths, quotes dashed with an arrowhead.
 
 Colors are authorship-relative: a post by the same author as its thread's root gets the
 plain card; a reply by anyone else is tinted; a quoted tweet is blue; off-tree quotes are

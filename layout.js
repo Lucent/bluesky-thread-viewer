@@ -11,7 +11,7 @@ export function initLayout(model) {
 	({INDEX, children, quotedBy, COLLAPSED, UPCOLLAPSED} = model);
 }
 
-// Box width (also used by the page for the foreignObject / card width) and the gaps
+// Box width (also used by the page for the card width) and the gaps
 // that separate posts, threads, and satellite quote stacks.
 export const NODE_W = 240;
 const H_GAP = 26, V_GAP = 46, SAT_GAP = 34, SAT_VGAP = 14;

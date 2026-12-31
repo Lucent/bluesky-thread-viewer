@@ -1,6 +1,6 @@
 // flexforest-view -- the retained-mode forest view. Owns the node/edge DOM, height
 // measurement, the reconcile (keep / move / create / destroy), the camera, and pointer
-// interaction. It knows nothing about posts, quotes, or clades: the app hands it a forest
+// interaction. It knows nothing about posts or quotes: the app hands it a forest
 // description plus, per key, a builder for the finished card element and a class string;
 // the library builds each card once, measures it, adopts it, and packs (via flexforest),
 // draws, and animates the diff.

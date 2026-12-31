@@ -4,3 +4,5 @@ did:plc:*/
 .env
 index.json
 __pycache__/
+/*.txt
+!requirements.txt

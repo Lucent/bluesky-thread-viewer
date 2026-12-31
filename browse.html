@@ -345,9 +345,9 @@ const setStatus = (m) => { $("#status").textContent = m; };
 // hand it a forest description plus, per key, finished card content and a class string; it
 // draws and animates. renderNode / edgeClass / onActivate / onFold
 // (hoisted, defined below) are the only place thread vocabulary meets the library.
-// Variable-height layout (layered: false): each reply a gap below its parent's actual bottom.
+// Each reply a gap below its parent's actual bottom.
 const view = new FlexForest($("#graph"), {
-	config: {nodeW: NODE_W, ...GAPS, layered: false},
+	config: {nodeW: NODE_W, ...GAPS},
 	renderNode, nodeClass, edgeClass, onActivate, onFold,
 });
 

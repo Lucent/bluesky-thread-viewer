@@ -1,6 +1,6 @@
 # bluesky-tools (thread browser) — agent & style guide
 
-An interactive pan/zoom view of Bluesky threads: assembles a post's full reply tree, draws quotes beside the posts that make them, pulls any post on demand. Static files, no build step, no server logic beyond a file host. The layout/animation engine is **flexforest** (a git submodule); this repo is the thread-specific *app* on top of it.
+An interactive pan/zoom view of Bluesky threads: assembles a post's full reply tree, draws quotes beside the posts that make them, pulls any post on demand. Static files, no build step, no server logic beyond a file host. The layout/animation engine is **flexforest** (the folder here); this repo is the thread-specific *app* on top of it.
 
 ## Craft doctrine
 
@@ -19,8 +19,8 @@ Single-developer craft, not a product built to spec. Lean, modern, no frameworks
 ## Architecture
 
 - **`layout.js`** — the pure, DOM-free layer. `buildVisible` builds the visible subgraph from the pinned threads (quotes → connecting edges or beside-the-post satellites; noise/graft/ up-root semantics); `describe` is the one **adapter** that maps thread vocabulary onto flexforest's neutral description — the page hands it to the view, and `computeLayout` packs the same description for the test. No DOM, no text metrics — heights are measured by the view and handed in. Runs and is asserted under Node.
-- **`browse.html`** — the app: the `INDEX` data model, API fetch/normalize, post-card DOM (`buildPost`), hash routing, and the flexforest callbacks. It constructs the view with `layered: false` (threads are variable-height) and supplies `renderNode` / `nodeClass` / `edgeClass` / `onActivate` / `onFold`.
-- **`flexforest/`** — the submodule (see its AGENTS.md). Owns geometry, the node (HTML) and edge (SVG) DOM, reconcile, the two motion timelines, camera, and pointers. This app never touches library internals except via the callbacks and `getElement`.
+- **`browse.html`** — the app: the `INDEX` data model, API fetch/normalize, post-card DOM (`buildPost`), hash routing, and the flexforest callbacks. It supplies `renderNode` / `nodeClass` / `edgeClass` / `onActivate` / `onFold`.
+- **`flexforest/`** — the library (see its AGENTS.md). Owns geometry, the node (HTML) and edge (SVG) DOM, reconcile, the two motion timelines, camera, and pointers. This app never touches library internals except via the callbacks and `getElement`.
 - **`test_layout.mjs`** — imports the real `layout.js` and replays ~1,600 views asserting zero box overlaps and zero inverted edges. Keep it green; it's the guard on the pure engine.
 
 ## Hash is the source of truth — and canonical

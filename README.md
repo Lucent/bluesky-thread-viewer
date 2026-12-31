@@ -1,60 +1,62 @@
-# Bluesky Tools
+# Bluesky thread viewer
 
-Utilities for downloading and exploring Bluesky accounts via goat.
+[threads.lucent.tools](https://threads.lucent.tools) draws a Bluesky account's threads as trees you can pan and zoom. The same repo has four command-line tools for a downloaded account.
 
-## Usage
+## Thread viewer
 
-Required packages: jq, golang
+It finds the root of each reply and draws the whole tree, with quotes and quoted-by posts beside each post. Posts by other people are fetched live from Bluesky's public API, with no login, so you see the whole conversation. Search matches text, image descriptions and links. Ctrl- or ⌘-click a quote to merge its thread into the view. There are no likes, metrics or ranking.
 
-- python3 -m venv .venv
-- source .venv/bin/activate
-- pip install -r requirements.txt
+[LAYOUT.md](LAYOUT.md) explains how the trees are packed. `flexforest/` is the drawing and animation library. There are no dependencies and no build step.
 
-- `./install.sh`
-  Installs the [goat](https://github.com/bluesky-social/indigo/blob/main/cmd/goat/README.md) repo-fetching tool.
+### Host it
 
-- `./fetch.sh username.bsky.social`
-  Fetches the given account's `.car` archive, then:
-  - Produces a **threaded plain-text** chronological export
-  - Outputs a `.jsonl` file for loading into [Nomic Atlas](https://atlas.nomic.ai)
-  - Generates a **heatmap** of post activity
-
-- `python thread_graph.py did:plc:... 3jtc66csqyr2o > post.mmd`
-  Emits a Mermaid flowchart for the entire thread containing that post (ancestors + every reply branch), shows every post that quotes it, and follows any quoted posts (recursively) to include their own replies/quotes. Render the `.mmd` text with [Mermaid CLI](https://github.com/mermaid-js/mermaid-cli) or another viewer to produce an SVG.
-
-## Thread browser (`browse.html`)
-
-An interactive, pan/zoom tree view of an account's threads. It finds the root of
-each reply and draws the whole reply tree, lays quotes and quoted-by posts in
-gutters beside each box, and **fetches the outside posts you replied to live from
-the public API** (no login) so you see the conversation, not just your half.
-Search matches text, image alt, and link URLs; ⌘/ctrl-click a quote to merge its
-thread in or pull a satellite into the tree. It reads a local archive and shows no
-likes, metrics, or ranking. Layout uses the vendored
-[d3-flextree](https://github.com/Klortho/d3-flextree) (`flextree.js`).
-
-The Docker build fetches the public repository for `BASE_ACCOUNT` directly. The
-host-side `install.sh` and `fetch.sh` utilities remain available for local analysis.
-
-### Run locally (no Docker)
-
-```
-python3 thread_browser.py did:plc:xxxxxxxx --serve 8000
-```
-
-Builds `index.json` from the archive and serves this folder; open
-<http://localhost:8000/browse.html>. Pure stdlib (no `pip install`). Needs
-internet: it pulls the posts you replied to and the images from the public Bluesky
-API/CDN at view time.
-
-### Serve publicly (Docker + Cloudflare Tunnel)
-
-```
-cp .env.example .env          # set BASE_ACCOUNT and TUNNEL_TOKEN
+```sh
+cp .env.example .env    # the Bluesky account, Cloudflare tunnel token
 ./build.sh
 docker compose up -d
 ```
 
-The image fetches `BASE_ACCOUNT`, resolves its DID, builds the static index, and
-serves `browse.html` (plus the experimental `layout-lab.html`). `build.sh`
-refreshes the account even when the rest of the Docker build remains cached.
+The build downloads the account. Run `./build.sh` again to refresh it.
+
+### Run it locally
+
+Download an account with `fetch.sh` below, then:
+
+```sh
+python3 thread_browser.py did:plc:xxxxxxxx --serve 8000
+```
+
+Open <http://localhost:8000/browse.html>.
+
+## Command-line tools
+
+These need `jq`, Go and Python.
+
+```sh
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+./install.sh            # goat, which downloads Bluesky accounts
+./fetch.sh username.bsky.social
+```
+
+`fetch.sh` downloads the account into the current folder, which can be anywhere, and runs the first three:
+
+| | |
+|---|---|
+| `thread_replies.py` | the whole account as threaded plain text, in order |
+| `embed_atlas.py` | a `.jsonl` file for [Nomic Atlas](https://atlas.nomic.ai) |
+| `bluesky_heatmap.py` | posts by hour, weekday and day, drawn in the terminal |
+| `thread_graph.py` | a [Mermaid](https://mermaid.js.org) diagram of one thread and everything that quotes it: `python3 thread_graph.py did:plc:xxxxxxxx POST_ID > thread.mmd` |
+
+## Tests
+
+```sh
+node test_pack.mjs
+node test_layout.mjs
+```
+
+Both check that no posts overlap: the first in random trees, the second in every thread in `index.json`, which `thread_browser.py` makes.
+
+## License
+
+AGPL-3.0. See [LICENSE](LICENSE).
